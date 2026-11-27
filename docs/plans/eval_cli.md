@@ -1018,9 +1018,13 @@ result. The inputs consisted of the mixture, reference, and separated audio.
   [TER protocol](../evaluation-protocol.md#token-error-rate) ·
   [Unicode word boundaries](https://www.unicode.org/reports/tr29/#Word_Boundaries)
 - Store `TokenCounts` with the edit counts, reference token count, language,
-  and `word` or `character` token type. Use `TokenCountResultStatus` for the
+  and `word` or `character` token type. Use `CountResultStatus` for the
   comparison outcome. Store raw reference activity in samples even on
-  target-only results. Result JSONs with the previous schema are recomputed.
+  target-only results. Zero indicates no detected speech, and `null` indicates
+  unavailable reference VAD. Result JSONs with the previous schema are recomputed.
+- `WhisperAsr` supplies normalized transcripts. `Ter` aligns the full-channel
+  transcript pair outside waveform interval dispatch. The evaluation identity
+  records transcription settings under `asr` and alignment settings under `ter`.
 - Report each language's pooled token counts and TER independently within T
   and R. Weight defined language scores by their share of eligible reference
   activity within that channel. Report raw activity shares, effective weights,

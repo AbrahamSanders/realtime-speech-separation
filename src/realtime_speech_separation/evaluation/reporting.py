@@ -236,7 +236,6 @@ def _recording_row(result: RecordingResult) -> dict[str, object]:
         row[f"{name}_status"] = channel.status
         row[f"{name}_reference_vad_error"] = channel.reference_vad_error
         row[f"{name}_separated_vad_error"] = channel.separated_vad_error
-        row[f"{name}_reference_active"] = channel.reference_active
         row[f"{name}_reference_active_samples"] = channel.reference_active_samples
         row[f"{name}_separated_missing_utterances"] = len(channel.separated_missing_utterances)
         summary = _channel_summary([channel], [result.sample_count or 0])
@@ -450,6 +449,8 @@ def _ter_summary(channels: Sequence[ChannelResult]) -> dict[str, object]:
         item["weight"] = weight
         if weight and item["ter"] is not None:
             contributions.append(weight * item["ter"])
+    if weighted_activity:
+        assert math.isclose(math.fsum(item["weight"] for item in languages.values()), 1.0)
 
     outcomes = [channel.ter for channel in channels]
     return {
@@ -512,11 +513,11 @@ def _channel_summary(channels: Sequence[ChannelResult], sample_counts: Sequence[
     prototypes = [channel.prototype for channel in channels]
     return {
         "recordings_by_status": _status_counts(channels, ("available", "unavailable")),
-        "inactive_reference_channels": sum(channel.reference_active is False for channel in channels),
+        "inactive_reference_channels": sum(channel.reference_active_samples == 0 for channel in channels),
         "active_output_frames_on_inactive_reference": sum(
             channel.activity.counts.tp + channel.activity.counts.fp
             for channel in channels
-            if channel.reference_active is False and channel.activity.status == "scored"
+            if channel.reference_active_samples == 0 and channel.activity.status == "scored"
         ),
         "separated_missing_utterance_count": sum(len(channel.separated_missing_utterances) for channel in channels),
         "metrics": metrics,

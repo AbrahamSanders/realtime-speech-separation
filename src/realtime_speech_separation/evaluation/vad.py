@@ -265,7 +265,6 @@ def prepare_separation(
             status="available" if available else "unavailable",
             reference_vad_error=original.error,
             separated_vad_error=output.error if output is not None else None,
-            reference_active=bool(original.intervals) if original.error is None else None,
             reference_vad=original.intervals,
             reference_active_samples=reference_active_samples,
             reference_utterances=original.utterances,

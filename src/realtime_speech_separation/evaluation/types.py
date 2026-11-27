@@ -23,7 +23,6 @@ Metric: TypeAlias = Literal[
 IntervalResultStatus: TypeAlias = Literal["scored", "ineligible", "undefined", "failed"]
 # Activity and transcription outcomes apply to full-channel counts.
 CountResultStatus: TypeAlias = Literal["scored", "disabled", "unavailable", "failed"]
-TokenCountResultStatus: TypeAlias = CountResultStatus
 TokenType: TypeAlias = Literal["word", "character"]
 IntervalSource: TypeAlias = Literal["reference_utterance", "reference_overlap", "separated_utterance"]
 INTERVAL_METRICS: tuple[Metric, ...] = (
@@ -334,7 +333,7 @@ class TokenErrorResult:
         reason: Explanation required for unavailable or failed outcomes.
     """
 
-    status: TokenCountResultStatus = "disabled"
+    status: CountResultStatus = "disabled"
     counts: TokenCounts | None = None
     reason: str | None = None
 
@@ -419,9 +418,6 @@ class ChannelResult:
     Attributes:
         status: available when the separated WAV contains this channel, or
             unavailable for a missing residual channel in target-only output.
-        reference_active: Activity from raw VAD, independent of utterance eligibility.
-            False means no speech was detected anywhere in this reference channel;
-            None means VAD was not obtained.
         reference_vad_error: Reference VAD failure, retained when activity is disabled.
         separated_vad_error: Separated VAD failure, independent of reference detection.
         reference_vad: Raw speech intervals detected across the full reference channel.
@@ -444,7 +440,6 @@ class ChannelResult:
     """
 
     status: Literal["available", "unavailable"] = "available"
-    reference_active: bool | None = None
     reference_vad_error: str | None = None
     separated_vad_error: str | None = None
     reference_vad: tuple[Interval, ...] = ()

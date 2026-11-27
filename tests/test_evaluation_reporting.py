@@ -255,7 +255,6 @@ def test_activity_and_ter_use_summed_counts_including_empty_reference_insertions
             activity=ActivityResult("scored", ActivityCounts(0, 2, 0, 10)),
             ter=word_result(0, 0, 3, 0),
             reference_active_samples=0,
-            reference_active=False,
         ),
         residual=first.channels["R"],
         target_only=True,
@@ -318,6 +317,8 @@ def test_ter_language_weighting_keeps_target_and_residual_independent() -> None:
     assert target["weighted_reference_active_samples"] == residual["weighted_reference_active_samples"] == 5000
     assert target["excluded_reference_active_samples"] == 2000
     assert residual["excluded_reference_active_samples"] == 6500
+    for channel in (target, residual):
+        assert sum(language["weight"] for language in channel["languages"].values()) == pytest.approx(1.0)
     assert target["unknown_reference_activity_recordings"] == residual["unknown_reference_activity_recordings"] == 1
     assert target["languages"]["en"]["ter"] == 0.5
     assert target["languages"]["en"]["weight"] == 0.4

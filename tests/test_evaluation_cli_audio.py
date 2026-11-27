@@ -12,8 +12,8 @@ import soundfile as sf
 
 from realtime_speech_separation.eval_cli import main
 from realtime_speech_separation.evaluation import pipeline
-from realtime_speech_separation.evaluation.asr import CHARACTER_TOKEN_LANGUAGES, AsrBackendError
-from realtime_speech_separation.evaluation.metrics import MetricScore
+from realtime_speech_separation.evaluation.asr import AsrBackendError
+from realtime_speech_separation.evaluation.metrics import CHARACTER_TOKEN_LANGUAGES, MetricScore
 from realtime_speech_separation.evaluation.reporting import parse_result, result_path
 from realtime_speech_separation.evaluation.speaker import MODEL_NAME, WeSpeaker
 from realtime_speech_separation.evaluation.types import (
@@ -503,7 +503,6 @@ def asr_runtime(core_runtime, monkeypatch):
             state.path = path
             self.language = language
             self.backend_version = "test-whisper"
-            self.versions = {"jiwer": "test-jiwer"}
             self.model_digest = "whisper-a"
             self.parameters = {"language_override": language}
 
@@ -523,7 +522,13 @@ def asr_runtime(core_runtime, monkeypatch):
                 raise AsrBackendError("transcription_error: test failure")
             return Transcript("Speech!", "speech", language)
 
-        def score(self, reference, separated):
+    class FakeTer:
+        """Align transcript pairs independently of the fake recognizer."""
+
+        versions = {"jiwer": "test-jiwer"}
+        parameters = {"word_tokenization": "whitespace"}
+
+        def __call__(self, reference, separated):
             """Return alignment counts and retain each comparison for assertions."""
             assert separated == reference
             token_type = "character" if reference.language in CHARACTER_TOKEN_LANGUAGES else "word"
@@ -533,6 +538,7 @@ def asr_runtime(core_runtime, monkeypatch):
             return TokenErrorResult("scored", counts)
 
     monkeypatch.setattr(pipeline, "WhisperAsr", FakeWhisperAsr)
+    monkeypatch.setattr(pipeline, "Ter", FakeTer)
     return state
 
 
@@ -561,6 +567,8 @@ def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
         assert record.configuration.parameters["protocol_scope"] == "full"
         assert record.configuration.asr_backend_version == "test-whisper"
         assert record.configuration.metric_backend_versions["jiwer"] == "test-jiwer"
+        assert record.configuration.parameters["ter"] == {"word_tokenization": "whitespace"}
+        assert record.configuration.parameters["asr"] == {"language_override": None}
         assert record.channels["R"].reference_transcript.language == "fr"
         assert record.channels["R"].reference_active_samples == 1400
         assert record.channels["T"].reference_active_samples == 0
@@ -952,7 +960,6 @@ def test_reference_vad_failure_preserves_independent_populations(tmp_path, core_
         failed = record.channels[failed_channel]
         healthy = record.channels[healthy_channel]
         assert failed.reference_vad_error == "test VAD failure"
-        assert failed.reference_active is None
         assert failed.reference_active_samples is None
         assert failed.separated_vad_error is None
         assert failed.separated_vad and failed.separated_utterances

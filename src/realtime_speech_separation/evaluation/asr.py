@@ -1,4 +1,4 @@
-"""Transcribe full evaluation channels with Whisper and count reference ASR edits."""
+"""Transcribe full evaluation channels with Whisper."""
 
 import tempfile
 import unicodedata
@@ -9,12 +9,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .reporting import content_digest
-from .types import TokenCounts, TokenErrorResult, Transcript
+from .types import Transcript
 
 MODEL_NAME = "large-v3-turbo"
 MODEL_FILENAME = f"ggml-{MODEL_NAME}.bin"
 MODEL_SHA256 = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
-CHARACTER_TOKEN_LANGUAGES = frozenset({"bo", "ja", "km", "lo", "my", "th", "yue", "zh"})
 LANGUAGE_DETECTION_OFFSET_MS = 0
 MODEL_OPTIONS = {"params_sampling_strategy": 0, "context_params": {"use_gpu": False, "flash_attn": False}}
 DECODE_OPTIONS = {
@@ -82,16 +81,15 @@ class WhisperAsr:
     """Reuse one CPU large-v3-turbo model within a sequential evaluation run."""
 
     def __init__(self, model_path: Path | None, language: str | None) -> None:
-        """Resolve a verified F16 model and load the optional backends."""
+        """Resolve a verified F16 model and load the Whisper backend."""
         if model_path is not None:
             model_path = model_path.expanduser().resolve()
             _verify_model(model_path)
 
         try:
-            from jiwer import process_characters, process_words
             from pywhispercpp.model import Model
         except (ImportError, OSError) as exc:
-            raise RuntimeError(f"Install the Whisper and JiWER runtimes with the eval extra: {exc}") from exc
+            raise RuntimeError(f"Install the Whisper runtime with the eval extra: {exc}") from exc
 
         self._languages = frozenset(Model.available_languages())
         self._language = language.strip().lower() if language is not None else None
@@ -101,10 +99,7 @@ class WhisperAsr:
             model_path = _cached_model()
         self._model = Model(str(model_path), **MODEL_OPTIONS)
         self.model_digest = MODEL_SHA256
-        self._process_words = process_words
-        self._process_characters = process_characters
         self.backend_version = version("pywhispercpp")
-        self.versions = {"jiwer": version("jiwer")}
         self.parameters = {
             "recognizer": "pywhispercpp.model.Model",
             "model": MODEL_FILENAME,
@@ -116,10 +111,6 @@ class WhisperAsr:
             "language_detection_offset_ms": LANGUAGE_DETECTION_OFFSET_MS,
             "normalizer": "nfc_lowercase_delete_unicode_punctuation_whitespace_v1",
             "unicode_version": unicodedata.unidata_version,
-            "character_token_languages": sorted(CHARACTER_TOKEN_LANGUAGES),
-            "character_tokenization": "jiwer_default_unicode_code_points_with_spaces",
-            "word_tokenization": "whitespace",
-            "comparison": "agreement_with_reference_asr",
         }
 
     def transcribe_reference(self, samples: NDArray[np.float32]) -> Transcript:
@@ -153,21 +144,3 @@ class WhisperAsr:
         """Transcribe a full 16 kHz mono estimate in its paired reference language."""
         waveform = np.ascontiguousarray(samples, dtype=np.float32)
         return self._transcribe(waveform, language)
-
-    def score(self, reference: Transcript, separated: Transcript) -> TokenErrorResult:
-        """Align a transcript pair with tokenization selected by its reference language."""
-        language = reference.language
-        assert language is not None
-        if language in CHARACTER_TOKEN_LANGUAGES:
-            process, token_type = self._process_characters, "character"
-        else:
-            process, token_type = self._process_words, "word"
-        try:
-            edits = process(reference.normalized, separated.normalized)
-        except ValueError as exc:
-            return TokenErrorResult("failed", reason=f"{token_type}_alignment_error: {exc}")
-        reference_count = edits.hits + edits.substitutions + edits.deletions
-        counts = TokenCounts(
-            edits.substitutions, edits.deletions, edits.insertions, reference_count, token_type, language
-        )
-        return TokenErrorResult("scored", counts)

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from realtime_speech_separation.evaluation import asr
+from realtime_speech_separation.evaluation import asr, metrics
 from realtime_speech_separation.evaluation.types import TokenCounts, Transcript
 
 
@@ -21,6 +21,7 @@ def whisper_runtime(tmp_path, monkeypatch):
     path.write_bytes(b"test-model")
     monkeypatch.setattr(asr, "MODEL_SHA256", hashlib.sha256(b"test-model").hexdigest())
     monkeypatch.setattr(asr, "version", lambda name: f"test-{name}")
+    monkeypatch.setattr(metrics, "version", lambda name: f"test-{name}")
     state = SimpleNamespace(path=path, detections=[], decodes=[], edits=[], downloads=[], probability=0.8)
 
     class Model:
@@ -83,6 +84,7 @@ def test_adapter_uses_full_contiguous_channels_and_resets_decode_settings(whispe
     """Use only reference detections, reapply decode settings, and keep raw segment text."""
     state = whisper_runtime
     adapter = asr.WhisperAsr(state.path, None)
+    score = metrics.Ter()
     assert state.loaded == (
         str(state.path),
         {"params_sampling_strategy": 0, "context_params": {"use_gpu": False, "flash_attn": False}},
@@ -91,7 +93,7 @@ def test_adapter_uses_full_contiguous_channels_and_resets_decode_settings(whispe
     for channel in (0, 1):
         reference = adapter.transcribe_reference(channels[:, channel])
         separated = adapter.transcribe_separated(channels[:, 1 - channel], reference.language)
-        assert adapter.score(reference, separated).counts == TokenCounts(0, 0, 0, 2, "word", reference.language)
+        assert score(reference, separated).counts == TokenCounts(0, 0, 0, 2, "word", reference.language)
         assert separated == reference
     for index, (waveform, offset) in enumerate(state.detections):
         np.testing.assert_array_equal(waveform, channels[:, index])
@@ -114,7 +116,8 @@ def test_override_and_invalid_detection(whisper_runtime):
     separated = adapter.transcribe_separated(waveform, reference.language)
     assert separated.language == "ja"
     assert adapter.parameters["language_override"] == "ja"
-    assert adapter.score(reference, separated).counts == TokenCounts(0, 0, 0, 7, "character", "ja")
+    score = metrics.Ter()
+    assert score(reference, separated).counts == TokenCounts(0, 0, 0, 7, "character", "ja")
     assert state.edits == [("character", "one two", "one two")]
     assert not state.detections
     with pytest.raises(RuntimeError, match="Unsupported --asr_language"):
@@ -153,10 +156,8 @@ def test_transcript_normalization():
 
 def test_jiwer_counts_known_pairs():
     """Check JiWER 4 edit counts with ordinary and empty transcripts when installed."""
-    jiwer = pytest.importorskip("jiwer", exc_type=ImportError)
-    adapter = asr.WhisperAsr.__new__(asr.WhisperAsr)
-    adapter._process_words = jiwer.process_words
-    adapter._process_characters = jiwer.process_characters
+    pytest.importorskip("jiwer", exc_type=ImportError)
+    score = metrics.Ter()
     for reference, hypothesis, expected in (
         ("one. A B C", "one X B", TokenCounts(1, 1, 0, 4, "word", "en")),
         ("", "One two.", TokenCounts(0, 0, 2, 0, "word", "en")),
@@ -170,7 +171,7 @@ def test_jiwer_counts_known_pairs():
     ):
         reference_text = Transcript(reference, asr.normalize_transcript(reference), expected.language)
         hypothesis_text = Transcript(hypothesis, asr.normalize_transcript(hypothesis), expected.language)
-        result = adapter.score(reference_text, hypothesis_text)
+        result = score(reference_text, hypothesis_text)
         assert result.status == "scored"
         assert result.counts == expected
 
@@ -188,6 +189,5 @@ def test_native_large_v3_turbo():
     assert "what your country can do for you" in reference.normalized
     separated = adapter.transcribe_separated(waveform, reference.language)
     assert separated == reference
-    assert adapter.score(reference, separated).counts == TokenCounts(
-        0, 0, 0, len(reference.normalized.split()), "word", "en"
-    )
+    score = metrics.Ter()
+    assert score(reference, separated).counts == TokenCounts(0, 0, 0, len(reference.normalized.split()), "word", "en")

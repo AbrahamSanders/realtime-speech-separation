@@ -237,7 +237,7 @@ def test_silero_channel_calls_state_reset_and_reference_reuse(fake_silero: Simpl
     assert channels["T"].reference_utterances == (SpeechRegion(Interval(0, 8000), 8000),)
     assert channels["T"].separated_utterances == ()
     assert channels["T"].activity.counts == ActivityCounts(2, 0, 3, 10)
-    assert channels["R"].reference_active is False
+    assert channels["R"].reference_active_samples == 0
     assert channels["R"].activity.counts == ActivityCounts(0, 2, 0, 10)
     assert target_only["T"].activity.counts == ActivityCounts(0, 0, 5, 10)
     assert target_only["R"].status == "unavailable"
@@ -279,7 +279,7 @@ def test_preparation_keeps_independent_channel_timing() -> None:
     assert original.overlap == (SpeechRegion(Interval(2000, 12000), 4000),)
     assert channels["T"].activity.counts == ActivityCounts(0, 0, 4, 10)
     assert channels["R"].reference_vad == intervals[2]
-    assert channels["R"].reference_active is True
+    assert channels["R"].reference_active_samples == 8000
     assert channels["R"].activity.status == "unavailable"
 
 

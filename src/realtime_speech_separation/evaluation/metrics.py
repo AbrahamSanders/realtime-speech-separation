@@ -1,6 +1,6 @@
 """Lazy CPU metric adapters for the evaluation pipeline.
 
-Adapters declare their interval duration threshold in `parameters`. The
+Interval adapters declare their duration threshold in `parameters`. Their
 `intrusive` flag indicates whether scoring requires a reference waveform.
 """
 
@@ -18,10 +18,48 @@ from numpy.typing import NDArray
 from .audio import EVALUATION_SAMPLE_RATE
 from .reporting import content_digest
 from .speaker import ReferencePrototype, WeSpeaker
-from .types import IntervalResultStatus
+from .types import IntervalResultStatus, TokenCounts, TokenErrorResult, Transcript
 from .vad import OVERLAP_MIN_ACTIVE_SAMPLES, UTTERANCE_MIN_ACTIVE_SAMPLES
 
 MODEL_QUALITY_MIN_ACTIVE_SAMPLES = 3 * EVALUATION_SAMPLE_RATE
+CHARACTER_TOKEN_LANGUAGES = frozenset({"bo", "ja", "km", "lo", "my", "th", "yue", "zh"})
+
+
+class Ter:
+    """Score normalized full-channel transcript pairs with JiWER."""
+
+    def __init__(self) -> None:
+        """Load the alignment backend and describe its tokenization settings."""
+        try:
+            from jiwer import process_characters, process_words
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(f"Install the JiWER runtime with the eval extra: {exc}") from exc
+        self._process_words = process_words
+        self._process_characters = process_characters
+        self.versions = {"jiwer": version("jiwer")}
+        self.parameters = {
+            "character_token_languages": sorted(CHARACTER_TOKEN_LANGUAGES),
+            "character_tokenization": "jiwer_default_unicode_code_points_with_spaces",
+            "word_tokenization": "whitespace",
+        }
+
+    def __call__(self, reference: Transcript, separated: Transcript) -> TokenErrorResult:
+        """Count edits with tokenization selected by the resolved reference language."""
+        language = reference.language
+        assert language is not None
+        if language in CHARACTER_TOKEN_LANGUAGES:
+            process, token_type = self._process_characters, "character"
+        else:
+            process, token_type = self._process_words, "word"
+        try:
+            edits = process(reference.normalized, separated.normalized)
+        except ValueError as exc:
+            return TokenErrorResult("failed", reason=f"{token_type}_alignment_error: {exc}")
+        reference_count = edits.hits + edits.substitutions + edits.deletions
+        counts = TokenCounts(
+            edits.substitutions, edits.deletions, edits.insertions, reference_count, token_type, language
+        )
+        return TokenErrorResult("scored", counts)
 
 
 @dataclass(frozen=True)
