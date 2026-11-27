@@ -284,26 +284,23 @@ no speech and `null` when reference VAD is unavailable.
 
 ## Aggregation
 
-- Activity P/R/F1 can be aggregated across the evaluation set by summing up the true positives, false positives, and false negatives across all recordings and then calculating precision, recall, and F1 score from these aggregated counts.
-- For each channel and language, sum substitutions, deletions, insertions, and
-  reference tokens across scored comparisons. Language TER is the sum of the
-  edits divided by total reference tokens. A language with zero reference
-  tokens has `null` TER. Empty references still contribute insertions to their
-  language totals.
-- All other metrics can be aggregated across the evaluation set by averaging the per-utterance scores, regardless of the recording they belong to.
+- Activity P/R/F1 can be aggregated across the evaluation set by summing up 
+  the true positives, false positives, and false negatives across all recordings 
+  and then calculating precision, recall, and F1 score from these aggregated counts.
+- Token Error Rate (TER) is computed across the evaluation set by summing aggregate
+  substitutions, deletions, insertions, and reference token counts across all recordings
+  and then taking the ratio of the total edits to the total reference tokens. TER is 
+  computed separetely for recordings of each language (decided by the resolved reference language)
+  and then combined into a weighted average (Overall TER). When computing Overall TER, the 
+  language-specific TER values are weighted by the contribution of each language's speech 
+  activity duration to the total TER-eligible speech activity duration. This excludes languages with
+  unknown speech activity duration or zero reference tokens from the weighted average.
+- All other metrics can be aggregated across the evaluation set by averaging the per-utterance 
+  scores, regardless of the recording they belong to.
 
 Activity precision, recall, or F1 is `null` when its own denominator is zero.
-Overall TER is a speech-duration-weighted average of language TERs, separately
-for T and R. Within a channel, attribute each available reference activity
-duration to its resolved language and sum across recordings. Known durations
-with a resolved language contribute even when alignment failed. For the
-average, divide each language's reference activity duration by the sum of
-durations for languages with defined TER. Report the total known reference
-activity, the activity excluded from the average, and the count of channels
-with unknown activity within each channel's report. Unassigned durations are
-excluded from weighting. A scored comparison with unknown VAD duration still
-contributes token counts to its language. Overall TER is `null` when the total
-eligible duration is zero. Keep T and R token counts and durations independent.
+Language-specific TER is `null` when the language has zero reference tokens. Overall
+TER is `null` when the channel has zero eligible reference activity duration.
 
 For each evaluation sample (consisting of the input mixture, reference, separated recordings),
 the evaluation CLI should output a JSON file with:
