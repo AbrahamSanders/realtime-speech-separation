@@ -32,10 +32,11 @@ from .types import (
     RecordingResult,
     ReferenceEmbeddingExtractionResult,
     ReferencePrototypeExtractionResult,
-    WordErrorResult,
+    TokenErrorResult,
 )
 
 PERCENTILE_METHOD = "linear"
+TOKEN_COUNT_FIELDS = ("substitutions", "deletions", "insertions", "reference_tokens")
 
 
 def strict_json_dumps(value: object) -> str:
@@ -155,7 +156,7 @@ def has_failures(result: RecordingResult) -> bool:
         channel.reference_vad_error is not None
         or channel.separated_vad_error is not None
         or channel.activity.status == "failed"
-        or channel.wer.status == "failed"
+        or channel.ter.status == "failed"
         or channel.prototype.status == "failed"
         or any(item.status == "failed" for item in channel.prototype.extractions)
         or any(metric.status == "failed" for metric in channel.metrics.values())
@@ -236,6 +237,7 @@ def _recording_row(result: RecordingResult) -> dict[str, object]:
         row[f"{name}_reference_vad_error"] = channel.reference_vad_error
         row[f"{name}_separated_vad_error"] = channel.separated_vad_error
         row[f"{name}_reference_active"] = channel.reference_active
+        row[f"{name}_reference_active_samples"] = channel.reference_active_samples
         row[f"{name}_separated_missing_utterances"] = len(channel.separated_missing_utterances)
         summary = _channel_summary([channel], [result.sample_count or 0])
         for metric, measurements in summary["metrics"].items():
@@ -249,15 +251,26 @@ def _recording_row(result: RecordingResult) -> dict[str, object]:
             for component in ("input_scores", "output_scores"):
                 if component in measurements:
                     row[f"{prefix}_{component}_mean"] = measurements[component]["mean"]
-        for metric in ("activity", "wer"):
-            row[f"{name}_{metric}_status"] = getattr(channel, metric).status
-            row[f"{name}_{metric}_reason"] = getattr(channel, metric).reason
-            for key, value in summary[metric].items():
-                if not isinstance(value, dict):
-                    row[f"{name}_{metric}_{key}"] = value
-            for key, value in summary[metric]["coverage"].items():
-                if not key.endswith("recordings") and key != "scored_per_candidate":
-                    row[f"{name}_{metric}_{key}"] = value
+        row[f"{name}_activity_status"] = channel.activity.status
+        row[f"{name}_activity_reason"] = channel.activity.reason
+        for key, value in summary["activity"].items():
+            if not isinstance(value, dict):
+                row[f"{name}_activity_{key}"] = value
+        for key, value in summary["activity"]["coverage"].items():
+            if not key.endswith("recordings") and key != "scored_per_candidate":
+                row[f"{name}_activity_{key}"] = value
+
+        outcome = channel.ter
+        counts = outcome.counts
+        row[f"{name}_ter_status"] = outcome.status
+        row[f"{name}_ter_reason"] = outcome.reason
+        row[f"{name}_ter_language"] = channel.reference_transcript.language if channel.reference_transcript else None
+        for key in (*TOKEN_COUNT_FIELDS, "token_type"):
+            row[f"{name}_ter_{key}"] = getattr(counts, key) if counts is not None else None
+        ratio = None
+        if counts is not None:
+            ratio = _ratio(counts.substitutions + counts.deletions + counts.insertions, counts.reference_tokens)
+        row[f"{name}_ter_ter"] = ratio
     return row
 
 
@@ -338,7 +351,7 @@ def distribution(values: Sequence[float]) -> dict[str, object]:
 
 def _status_counts(
     items: Sequence[
-        MetricResult | ActivityResult | WordErrorResult | ReferencePrototypeExtractionResult | ChannelResult
+        MetricResult | ActivityResult | TokenErrorResult | ReferencePrototypeExtractionResult | ChannelResult
     ],
     statuses: Sequence[str],
 ) -> dict[str, int]:
@@ -347,8 +360,8 @@ def _status_counts(
     return {status: counts[status] for status in statuses}
 
 
-def _count_result_coverage(items: Sequence[ActivityResult | WordErrorResult]) -> dict[str, object]:
-    """Report activity/WER recording coverage without counting disabled channels."""
+def _count_result_coverage(items: Sequence[ActivityResult | TokenErrorResult]) -> dict[str, object]:
+    """Report recording coverage for eligible, requested full-channel measurements."""
     candidates = sum(item.status in ("scored", "failed") for item in items)
     scored = sum(item.status == "scored" for item in items)
     return {
@@ -358,7 +371,7 @@ def _count_result_coverage(items: Sequence[ActivityResult | WordErrorResult]) ->
     }
 
 
-def _recording_coverage(items: Sequence[MetricResult | ActivityResult | WordErrorResult]) -> dict[str, object]:
+def _recording_coverage(items: Sequence[MetricResult | ActivityResult | TokenErrorResult]) -> dict[str, object]:
     """Count recording participation separately from interval eligibility.
 
     Error exclusions have no metric value: prerequisite failures or all candidates
@@ -398,6 +411,57 @@ def _recording_coverage(items: Sequence[MetricResult | ActivityResult | WordErro
         "excluded_due_to_errors": excluded,
         "partially_failed_recordings": partial,
         "exclusion_reasons": dict(sorted(reasons.items())),
+    }
+
+
+def _language_ter(channels: Sequence[ChannelResult]) -> dict[str, object]:
+    """Pool token edits and reference activity for one language in one channel."""
+    outcomes = [channel.ter for channel in channels]
+    counts = [outcome.counts for outcome in outcomes if outcome.counts is not None]
+    edits = {key: sum(getattr(count, key) for count in counts) for key in TOKEN_COUNT_FIELDS}
+    errors = edits["substitutions"] + edits["deletions"] + edits["insertions"]
+    activity = sum(channel.reference_active_samples or 0 for channel in channels)
+    return {
+        "token_type": counts[0].token_type if counts else None,
+        "reference_active_samples": activity,
+        "unknown_reference_activity_recordings": sum(channel.reference_active_samples is None for channel in channels),
+        "scored_recordings": len(counts),
+        "empty_reference_recordings": sum(count.reference_tokens == 0 for count in counts),
+        **edits,
+        "ter": _ratio(errors, edits["reference_tokens"]),
+    }
+
+
+def _ter_summary(channels: Sequence[ChannelResult]) -> dict[str, object]:
+    """Report one channel's language scores and renormalize over eligible speech duration."""
+    by_language: dict[str, list[ChannelResult]] = {}
+    for channel in channels:
+        if channel.reference_transcript is not None and channel.reference_transcript.language:
+            by_language.setdefault(channel.reference_transcript.language, []).append(channel)
+
+    languages = {language: _language_ter(records) for language, records in sorted(by_language.items())}
+    total_activity = sum(channel.reference_active_samples or 0 for channel in channels)
+    weighted_activity = sum(item["reference_active_samples"] for item in languages.values() if item["ter"] is not None)
+    contributions = []
+    for item in languages.values():
+        activity = item["reference_active_samples"]
+        item["reference_activity_share"] = _ratio(activity, total_activity)
+        weight = _ratio(activity if item["ter"] is not None else 0, weighted_activity)
+        item["weight"] = weight
+        if weight and item["ter"] is not None:
+            contributions.append(weight * item["ter"])
+
+    outcomes = [channel.ter for channel in channels]
+    return {
+        "ter": math.fsum(contributions) if weighted_activity else None,
+        "languages": languages,
+        "reference_active_samples": total_activity,
+        "weighted_reference_active_samples": weighted_activity,
+        "excluded_reference_active_samples": total_activity - weighted_activity,
+        "unknown_reference_activity_recordings": sum(channel.reference_active_samples is None for channel in channels),
+        "recordings_by_status": _status_counts(outcomes, ("scored", "disabled", "unavailable", "failed")),
+        "recording_coverage": _recording_coverage(outcomes),
+        "coverage": _count_result_coverage(outcomes),
     }
 
 
@@ -445,23 +509,6 @@ def _channel_summary(channels: Sequence[ChannelResult], sample_counts: Sequence[
         "recall": _ratio(tp, tp + fn),
         "f1": _ratio(2 * tp, 2 * tp + fp + fn),
     }
-    words = [channel.wer for channel in channels]
-    word_counts = [item.counts for item in words if item.status == "scored"]
-    edits = {
-        key: sum(getattr(item, key) for item in word_counts)
-        for key in ("substitutions", "deletions", "insertions", "reference_words")
-    }
-    wer = {
-        "recordings_by_status": _status_counts(words, ("scored", "disabled", "unavailable", "failed")),
-        "recording_coverage": _recording_coverage(words),
-        "coverage": {
-            **_count_result_coverage(words),
-            "scored_reference_words": edits["reference_words"],
-            "empty_reference_recordings": sum(item.reference_words == 0 for item in word_counts),
-        },
-        **edits,
-        "wer": _ratio(edits["substitutions"] + edits["deletions"] + edits["insertions"], edits["reference_words"]),
-    }
     prototypes = [channel.prototype for channel in channels]
     return {
         "recordings_by_status": _status_counts(channels, ("available", "unavailable")),
@@ -474,7 +521,7 @@ def _channel_summary(channels: Sequence[ChannelResult], sample_counts: Sequence[
         "separated_missing_utterance_count": sum(len(channel.separated_missing_utterances) for channel in channels),
         "metrics": metrics,
         "activity": activity,
-        "wer": wer,
+        "ter": _ter_summary(channels),
         "prototype": {
             "recordings_by_status": _status_counts(prototypes, ("available", "unavailable", "disabled", "failed")),
             "coverage": coverage([item for prototype in prototypes for item in prototype.extractions]),

@@ -60,8 +60,8 @@ backend detects speech (Silero), the speaker backend extracts embeddings
 | ViSQOL | Official Python API, speech mode and matching model asset. | Native installation; use the array API. [Setup/API](https://github.com/google/visqol#python-api-usage). |
 | DNSMOS-P.808 | TorchMetrics `deep_noise_suppression_mean_opinion_score`, `personalized=False`. | Select P.808 from the four returned components; add CPU ONNX Runtime and requests. [API](https://github.com/Lightning-AI/torchmetrics/blob/master/src/torchmetrics/functional/audio/dnsmos.py). |
 | Speaker embeddings | WeSpeaker multilingual VoxBlink2 SimAMResNet34 ONNX model. | Use CPU ONNX Runtime and the official `torchaudio.compliance.kaldi` frontend with ABI-compatible PyTorch and TorchAudio builds. [Models](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md?plain=1), [frontend](https://github.com/wenet-e2e/wespeaker/blob/master/wespeaker/bin/infer_onnx.py). |
-| Transcription | In-process `pywhispercpp.model.Model`, local `ggml-large-v3-turbo.bin`. | Pass 16 kHz float32 arrays; check binding/native build compatibility. [API](https://github.com/absadiki/pywhispercpp/blob/main/pywhispercpp/model.py). |
-| WER | `jiwer.process_words`, JiWER 4+. | Retain edit counts, including insertions against empty references. [Usage](https://jitsi.github.io/jiwer/usage/). |
+| Transcription | In-process `pywhispercpp.model.Model` with `ggml-large-v3-turbo.bin`. | Provision the model with pywhispercpp and pass 16 kHz float32 arrays. [API](https://github.com/absadiki/pywhispercpp/blob/main/pywhispercpp/model.py). |
+| TER | JiWER 4+ `process_words` or `process_characters`, selected by language. | Retain edit counts, including insertions against empty references. [Usage](https://jitsi.github.io/jiwer/usage/). |
 | Intervals, activity, cosine, aggregation | Small NumPy/Python helpers. | Reuse libraries for signal metrics, features, neural inference, and edit distance. |
 
 Use `eval` for Silero, TorchMetrics, pystoi, PESQ, DNSMOS, the speaker frontend,
@@ -82,13 +82,11 @@ The following is the implementation checklist; the protocol owns the definitions
 - **Prototypes:** average raw reference embeddings with equal utterance weight,
   then apply ordinary cosine normalization. A failed required reference embedding
   makes that channel's prototype unavailable.
-- **WER:** apply the same Unicode NFC, lowercase, punctuation removal, whitespace
-  normalization, and whitespace tokenization to both transcripts. Detect language
-  from each reference channel and use it for its separation, with an explicit
-  language override available. Use transcription rather than translation.
-  Corpus WER is `null` when total reference words are zero; otherwise include all
-  insertions, including those from empty references. Document whitespace WER's
-  language limitations and label it as agreement with reference ASR.
+- **Transcription agreement.** Apply the same Unicode NFC, lowercase, punctuation
+  removal, and whitespace normalization to both transcripts. Use the resolved
+  reference language for its paired estimate and to select word or character
+  tokenization. Pool edit counts within each language and channel, including
+  insertions against empty references. See the [Stage 9 notes](#stage-9--add-transcription-and-ter).
 
 ## Implementation structure
 
@@ -112,8 +110,8 @@ so package import and CLI help work without those external libraries.
 - Preflight requested packages/assets and load each model/session once. Default
   to CPU and use backend-provided inference handling. Leave runtime thread
   configuration to the user and external libraries. Reuse local assets for offline
-  evaluation. The default WeSpeaker export downloads during preflight when its
-  verified cache entry is missing. Evaluation uses CPU.
+  evaluation. The default WeSpeaker and Whisper exports download during preflight
+  when their verified cache entries are missing. Evaluation uses CPU.
 - Validate audio once at the loading boundary. Represent missing/unreadable files
   and invalid waveforms with one recording-error record containing path and
   reason; reuse decoder exceptions for file errors.
@@ -141,8 +139,8 @@ Define one schema containing:
   samples separately, excluding merged gaps and added padding. Raw VAD intervals
   are fully active and need no separate active-sample count. Derive spans from
   bounds.
-- Activity TP/FP/FN and frame counts; WER S/D/I/reference-word counts, status,
-  and raw/normalized full-channel transcripts.
+- Activity TP/FP/FN and frame counts, raw reference VAD-active sample counts, and
+  TER counts with the language, token type, and status. Store both transcripts.
 - T/R `IntervalMetricResult` records for `si_sdri`, `overlap_si_sdri`, `stoi`, `stoii`,
   `pesq`, `visqol`, `dnsmos_p808`, and `speaker_cosine`. Each references its interval,
   with `interval_source` specifying how its bounds were selected,
@@ -158,7 +156,7 @@ Derive coverage counts and reason totals from interval results during reporting;
 maintain no parallel mutable counters. Use the protocol's candidate/eligible/scored
 rules. Candidates are reference utterances for intrusive metrics, reference
 overlap regions for overlap SI-SDRi, and separated utterances for DNSMOS/similarity.
-Report activity/WER coverage in recording, frame, and word units as appropriate.
+Report activity and TER coverage in recording, frame, and language-specific token units.
 
 Group summaries by inference hash and evaluation ID. Apply the protocol's pooled
 aggregation independently per channel, metric, and overall/overlap condition.
@@ -929,7 +927,7 @@ active samples qualify and that 47,999 active samples in a 48,000-sample span
 are ineligible. The full suite still passes. A CPU CLI rerun recomputed both
 results produced under the previous span rule and wrote a new report.
 
-### Stage 9 — Add transcription and WER
+### Stage 9 — Add transcription and TER
 
 - Add `asr.py` using in-process pywhispercpp and a local large-v3-turbo model.
   Add pywhispercpp and JiWER 4+ to `eval`. Record decoding settings and quantization.
@@ -938,9 +936,9 @@ results produced under the previous span rule and wrote a new report.
 - Apply the agreed language policy and deterministic settings where available.
   Reset decode parameters and context/prompts between independent channels/files;
   verify the pinned binding's language-detection API.
-- Normalize transcripts and retain S/D/I and reference words
-  (`hits + substitutions + deletions`), with raw/normalized text and
-  recognizer/normalizer identities.
+- Normalize transcripts and retain S/D/I and reference token counts
+  (`hits + substitutions + deletions`), with language, token type,
+  raw/normalized text, and recognizer/normalizer identities.
   Rely on documented binding returns/errors; timeouts and cancellation machinery
   are outside this implementation.
 
@@ -950,13 +948,15 @@ and no prompt/parameter leakage. Keep real large-v3-turbo transcription opt-in.
 
 **Implementation notes**
 
-- `--metrics wer` loads one CPU pywhispercpp model. The existing `eval` extra
+- `--metrics ter` loads one CPU pywhispercpp model. The existing `eval` extra
   includes `pywhispercpp>=1.5.1` and `jiwer>=4`. The implementation assumes the
   upstream F16 large-v3-turbo export at revision
-  `5359861c739e955e79d9a303bcbc70fb988958b1` for comparable scores. Preflight
-  verifies its SHA-256 before loading it. Place the file in the RTSS ASR cache
-  or supply `--asr_model_path`. Evaluation uses the local file offline.
-  [Model setup](../../README.md#whisper-setup)
+  `5359861c739e955e79d9a303bcbc70fb988958b1` for comparable scores. RTSS calls
+  pywhispercpp's named downloader on a cache miss, verifies the SHA-256, and
+  publishes the file atomically to the binding's model cache. Subsequent runs
+  use the cache offline. `--asr_model_path` uses a verified local copy.
+  [Model setup](../../README.md#whisper-setup) ·
+  [Binding downloader](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/utils.py)
 - pywhispercpp 1.5.1 returns `((language, probability), all_probabilities)` from
   `Model.auto_detect_language`. RTSS sends the full reference waveform and
   uses the binding's first analysis window at offset zero. A valid language
@@ -974,11 +974,9 @@ and no prompt/parameter leakage. Keep real large-v3-turbo transcription opt-in.
   counts, use the binding defaults. It joins the stripped segments returned by
   the binding with single spaces. The evaluation ID includes the model digest,
   quantization, recognizer and JiWER versions, decoding settings, language
-  override, normalizer identity, and Unicode data version. Per-channel JSON uses
-  the existing transcript/count schema. The CSV records edit counts per
-  separation, and the summary pools them by channel, including insertions
-  against empty references.
-- Exposed transcription and alignment errors mark the affected WER outcome as
+  override, normalizer identity, and Unicode data version. The CSV records edit
+  counts per separation, and the summary pools them by channel and language.
+- Exposed transcription and alignment errors mark the affected metric outcome as
   failed. A failed separated transcription retains its successful reference
   transcript. pywhispercpp 1.5.1's public transcription method discards the native
   `whisper_full` return code, so an error visible only through that code cannot
@@ -1008,6 +1006,42 @@ A CPU CLI smoke test on a temporary copy of a 60-second CallFriend dev-set
 triple scored both channels and detected English for each. The edit counts
 agreed across the result JSON, summary JSON, and CSV. A rerun reused the
 result. The inputs consisted of the mixture, reference, and separated audio.
+
+#### Tokenization and language weighting
+
+- Include `ter` in `all` as the only transcription metric. Run one JiWER
+  alignment per available T or R channel pair. Use `process_characters` for
+  Tibetan, Japanese, Khmer, Lao, Burmese, Thai, Cantonese, and Chinese (`bo`,
+  `ja`, `km`, `lo`, `my`, `th`, `yue`, and `zh`). Use `process_words` for other
+  languages. The choice applies to detected and overridden language codes.
+  Record the language policy and tokenization in the evaluation identity.
+  [TER protocol](../evaluation-protocol.md#token-error-rate) ·
+  [Unicode word boundaries](https://www.unicode.org/reports/tr29/#Word_Boundaries)
+- Store `TokenCounts` with the edit counts, reference token count, language,
+  and `word` or `character` token type. Use `TokenCountResultStatus` for the
+  comparison outcome. Store raw reference activity in samples even on
+  target-only results. Result JSONs with the previous schema are recomputed.
+- Report each language's pooled token counts and TER independently within T
+  and R. Weight defined language scores by their share of eligible reference
+  activity within that channel. Report raw activity shares, effective weights,
+  and excluded activity. Report the recording-level token ratio and language
+  metadata in the CSV. A missing output can contribute known reference duration
+  to the excluded total for that channel.
+
+**Tests**
+
+Cover tokenization under detection and override, Unicode and empty inputs,
+pooled token counts with insertions, and activity-weighted scores on channels
+with different language distributions. Check missing VAD, missing languages,
+zero-duration languages, and languages with zero reference tokens. Verify JSON,
+CSV, cache reuse, and opt-in native Whisper scoring.
+
+Ruff lint and formatting, `git diff --check`, and pytest passed with JiWER
+available (261 passed, six opt-in skips). The opt-in Whisper CPU test also
+passed. A separate offline CLI run with the cached model scored identical
+target audio at zero TER over 22 English words. It verified the raw reference
+VAD duration and language weight in the reports, the unavailable residual
+outcome, and result reuse on rerun.
 
 ### Stage 10 — Finish reports, documentation, and integration
 

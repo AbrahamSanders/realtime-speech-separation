@@ -12,11 +12,17 @@ import soundfile as sf
 
 from realtime_speech_separation.eval_cli import main
 from realtime_speech_separation.evaluation import pipeline
-from realtime_speech_separation.evaluation.asr import AsrBackendError
+from realtime_speech_separation.evaluation.asr import CHARACTER_TOKEN_LANGUAGES, AsrBackendError
 from realtime_speech_separation.evaluation.metrics import MetricScore
 from realtime_speech_separation.evaluation.reporting import parse_result, result_path
 from realtime_speech_separation.evaluation.speaker import MODEL_NAME, WeSpeaker
-from realtime_speech_separation.evaluation.types import ALL_METRICS, Interval, Transcript, WordCounts, WordErrorResult
+from realtime_speech_separation.evaluation.types import (
+    ALL_METRICS,
+    Interval,
+    TokenCounts,
+    TokenErrorResult,
+    Transcript,
+)
 from realtime_speech_separation.evaluation.vad import (
     OVERLAP_MIN_ACTIVE_SAMPLES,
     UTTERANCE_MIN_ACTIVE_SAMPLES,
@@ -470,10 +476,10 @@ def test_cli_checks_detected_activity_before_scoring(tmp_path, core_runtime, met
     assert (candidate.status, candidate.reason) == ("ineligible", "insufficient_activity")
 
 
-@pytest.mark.parametrize("selection", [[], ["--metrics", "all"], ["--metrics", "wer"], ["--metrics", "core", "wer"]])
+@pytest.mark.parametrize("selection", [[], ["--metrics", "all"], ["--metrics", "ter"]])
 @pytest.mark.parametrize("corrupt", [False, True])
-def test_wer_model_errors_fail_before_processing(tmp_path, core_runtime, selection, corrupt, caplog) -> None:
-    """Require the local model for WER, including when selected implicitly via all."""
+def test_ter_model_errors_fail_before_processing(tmp_path, core_runtime, selection, corrupt, caplog) -> None:
+    """Reject invalid explicit model paths before processing requested ASR metrics."""
     model_path = tmp_path / "test.bin"
     if corrupt:
         model_path.write_bytes(b"corrupt model")
@@ -484,103 +490,141 @@ def test_wer_model_errors_fail_before_processing(tmp_path, core_runtime, selecti
 
 
 @pytest.fixture
-def wer_runtime(core_runtime, monkeypatch):
+def asr_runtime(core_runtime, monkeypatch):
     """Inject a deterministic full-channel adapter at the pipeline's preflight boundary."""
-    state = SimpleNamespace(references=[], separations=[], fail=0, digest="whisper-a")
+    state = SimpleNamespace(references=[], separations=[], scores=[], fail=0, detected_residual="fr")
 
-    class FakeWhisperWer:
+    class FakeWhisperAsr:
         """Make channel assignment, failures, and provenance visible to the CLI tests."""
 
         def __init__(self, path, language):
             """Capture the model path and language override passed to preflight."""
-            core_runtime.loads["wer"] += 1
+            core_runtime.loads["asr"] += 1
             state.path = path
             self.language = language
             self.backend_version = "test-whisper"
             self.versions = {"jiwer": "test-jiwer"}
-            self.model_digest = state.digest
+            self.model_digest = "whisper-a"
             self.parameters = {"language_override": language}
 
         def transcribe_reference(self, waveform):
-            """Transcribe the target as English and residual as French unless overridden."""
+            """Transcribe a reference and resolve its language from the channel marker."""
             marker = round(float(waveform[0]))
             state.references.append((marker, len(waveform)))
             if marker == state.fail:
                 raise AsrBackendError("transcription_error: test failure")
-            return Transcript("Speech!", "speech", self.language or ("en" if marker == 1 else "fr"))
+            return Transcript("Speech!", "speech", self.language or ("en" if marker == 1 else state.detected_residual))
 
-        def compare(self, reference, waveform):
-            """Score the full estimate using its corresponding reference language."""
+        def transcribe_separated(self, waveform, language):
+            """Transcribe the full estimate in its paired reference language."""
             marker = round(float(waveform[0]))
-            state.separations.append((marker, len(waveform), reference.language))
+            state.separations.append((marker, len(waveform), language))
             if marker == state.fail:
-                return WordErrorResult("failed", reference=reference, reason="separated_transcription_error")
-            return WordErrorResult("scored", WordCounts(0, 0, 0, 1), reference, reference)
+                raise AsrBackendError("transcription_error: test failure")
+            return Transcript("Speech!", "speech", language)
 
-    monkeypatch.setattr(pipeline, "WhisperWer", FakeWhisperWer)
+        def score(self, reference, separated):
+            """Return alignment counts and retain each comparison for assertions."""
+            assert separated == reference
+            token_type = "character" if reference.language in CHARACTER_TOKEN_LANGUAGES else "word"
+            token_count = 6 if token_type == "character" else 1
+            state.scores.append((token_type, reference.language))
+            counts = TokenCounts(0, 0, 0, token_count, token_type, reference.language)
+            return TokenErrorResult("scored", counts)
+
+    monkeypatch.setattr(pipeline, "WhisperAsr", FakeWhisperAsr)
     return state
 
 
-def test_full_cli_scores_wer_independently_of_vad_and_reuses_references(
-    tmp_path, core_runtime, wer_runtime, monkeypatch
+def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
+    tmp_path, core_runtime, asr_runtime, monkeypatch
 ):
     """Default to all metrics, process complete channels, and scope reference reuse to one mixture."""
     write_triple(tmp_path, name="stereo", variants=("a", "b"), sample_count=32001)
     write_triple(tmp_path, name="mono", channels=1)
-    core_runtime.vad_intervals = dict.fromkeys((1, 2, 3, 4), ())
+    core_runtime.vad_intervals = {1: (), 2: (Interval(100, 700), Interval(2000, 2800)), 3: (), 4: ()}
     speaker_model = tmp_path / "speaker.onnx"
     monkeypatch.setattr(pipeline, "cached_speaker_model", lambda: speaker_model)
     model = tmp_path / "whisper.bin"
     args = ["--input_dir", str(tmp_path), "--asr_model_path", str(model)]
     assert main(args) == 0
-    assert wer_runtime.path == model
-    assert core_runtime.loads["wer"] == 1
-    assert Counter(wer_runtime.references) == {(1, 32001): 1, (2, 32001): 1, (1, 16000): 1}
-    assert Counter(wer_runtime.separations) == {(3, 32001, "en"): 2, (4, 32001, "fr"): 2, (3, 16000, "en"): 1}
+    assert asr_runtime.path == model
+    assert core_runtime.loads["asr"] == 1
+    assert Counter(asr_runtime.references) == {(1, 32001): 1, (2, 32001): 1, (1, 16000): 1}
+    assert Counter(asr_runtime.separations) == {(3, 32001, "en"): 2, (4, 32001, "fr"): 2, (3, 16000, "en"): 1}
+    assert Counter(asr_runtime.scores) == {("word", "en"): 3, ("word", "fr"): 2}
     mono, *stereo = results_in(tmp_path)
-    assert mono.channels["R"].wer.status == "unavailable"
+    assert mono.channels["R"].ter.status == "unavailable"
+    assert mono.channels["R"].reference_active_samples == 1400
     for record in stereo:
         assert set(record.configuration.metrics) == set(ALL_METRICS)
         assert record.configuration.parameters["protocol_scope"] == "full"
         assert record.configuration.asr_backend_version == "test-whisper"
         assert record.configuration.metric_backend_versions["jiwer"] == "test-jiwer"
-        assert record.channels["R"].wer.reference.language == "fr"
+        assert record.channels["R"].reference_transcript.language == "fr"
+        assert record.channels["R"].reference_active_samples == 1400
+        assert record.channels["T"].reference_active_samples == 0
     summary_path = tmp_path / f"summary_a_{stereo[0].evaluation_id}_all.json"
     summary = json.loads(summary_path.read_text())
-    assert summary["channels"]["R"]["wer"]["reference_words"] == 1
+    assert summary["channels"]["R"]["ter"]["languages"]["fr"]["reference_tokens"] == 1
+    assert summary["channels"]["R"]["ter"]["ter"] == 0.0
+    assert summary["channels"]["T"]["ter"]["ter"] is None
     csv_path = tmp_path / f"metrics_a_{stereo[0].evaluation_id}_all.csv"
     with csv_path.open(newline="") as stream:
         (row,) = csv.DictReader(stream)
-    assert row["R_wer_wer"] == "0.0"
+    assert row["R_ter_ter"] == "0.0"
+    assert row["R_ter_token_type"] == "word"
+    assert row["R_ter_language"] == "fr"
+    assert row["R_reference_active_samples"] == "1400"
+    assert row["T_ter_ter"] == "0.0"
 
-    wer_runtime.references.clear()
-    wer_runtime.separations.clear()
+    asr_runtime.references.clear()
+    asr_runtime.separations.clear()
     assert main(args) == 0
-    assert not wer_runtime.references and not wer_runtime.separations
+    assert not asr_runtime.references and not asr_runtime.separations
     assert json.loads(summary_path.read_text())["recordings"]["reused"] == 1
 
     assert main([*args, "--asr_language", "fr"]) == 0
     assert len({record.evaluation_id for record in results_in(tmp_path)}) == 2
-    assert {language for _, _, language in wer_runtime.separations} == {"fr"}
+    assert {language for _, _, language in asr_runtime.separations} == {"fr"}
+
+
+@pytest.mark.parametrize("override", [None, "zh"])
+def test_cli_language_selects_a_single_token_type_per_channel(tmp_path, asr_runtime, override):
+    """Apply detection and override to both the decode and single TER alignment."""
+    write_triple(tmp_path)
+    asr_runtime.detected_residual = "ja"
+    language = override or "ja"
+    args = ["--input_dir", str(tmp_path), "--metrics", "ter"]
+    if override:
+        args.extend(("--asr_language", override))
+    assert main(args) == 0
+    (record,) = results_in(tmp_path)
+    residual = record.channels["R"]
+    assert residual.reference_transcript.language == language
+    assert residual.separated_transcript.language == language
+    assert residual.ter.counts == TokenCounts(0, 0, 0, 6, "character", language)
+    expected_target = ("character", "zh") if override else ("word", "en")
+    assert asr_runtime.scores == [expected_target, ("character", language)]
 
 
 @pytest.mark.parametrize("failed_marker", [1, 3])
-def test_asr_failure_retains_other_scores_and_retries(tmp_path, core_runtime, wer_runtime, failed_marker):
-    """Persist failed WER and retry without discarding the healthy channel or requested activity."""
+def test_asr_failure_retains_other_scores_and_retries(tmp_path, asr_runtime, failed_marker):
+    """Persist failed alignments and retry while keeping the healthy channel and activity."""
     write_triple(tmp_path)
-    wer_runtime.fail = failed_marker
-    args = ["--input_dir", str(tmp_path), "--metrics", "activity", "wer"]
+    asr_runtime.fail = failed_marker
+    args = ["--input_dir", str(tmp_path), "--metrics", "activity", "ter"]
     assert main(args) == 1
     (record,) = results_in(tmp_path)
     target = record.channels["T"]
-    assert target.wer.status == "failed"
-    assert (target.wer.reference is None) == (failed_marker == 1)
-    assert record.channels["R"].wer.status == "scored"
+    assert target.ter.status == "failed"
+    assert (target.reference_transcript is None) == (failed_marker == 1)
+    assert record.channels["R"].ter.status == "scored"
     assert target.activity.status == "scored"
-    wer_runtime.fail = 0
+    asr_runtime.fail = 0
     assert main(args) == 0
     (record,) = results_in(tmp_path)
-    assert record.channels["T"].wer.status == "scored"
+    assert record.channels["T"].ter.status == "scored"
 
 
 def test_speaker_prototypes_use_raw_equal_weights_and_are_scoped_to_each_recording(tmp_path, core_runtime) -> None:
@@ -909,6 +953,7 @@ def test_reference_vad_failure_preserves_independent_populations(tmp_path, core_
         healthy = record.channels[healthy_channel]
         assert failed.reference_vad_error == "test VAD failure"
         assert failed.reference_active is None
+        assert failed.reference_active_samples is None
         assert failed.separated_vad_error is None
         assert failed.separated_vad and failed.separated_utterances
         assert failed.reference_utterances == ()

@@ -258,12 +258,16 @@ def prepare_separation(
         else:
             counts = activity_counts(original.frames, output.frames)
             activity = ActivityResult("scored", counts)
+        reference_active_samples = None
+        if original.error is None:
+            reference_active_samples = sum(interval.end - interval.start for interval in original.intervals)
         channels[channel] = ChannelResult(
             status="available" if available else "unavailable",
             reference_vad_error=original.error,
             separated_vad_error=output.error if output is not None else None,
             reference_active=bool(original.intervals) if original.error is None else None,
             reference_vad=original.intervals,
+            reference_active_samples=reference_active_samples,
             reference_utterances=original.utterances,
             separated_vad=output.intervals if output is not None else (),
             separated_utterances=output.utterances if output is not None else (),

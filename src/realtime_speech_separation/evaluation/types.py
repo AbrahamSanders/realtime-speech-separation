@@ -16,13 +16,15 @@ from .. import __version__
 
 Channel: TypeAlias = Literal["T", "R"]
 Metric: TypeAlias = Literal[
-    "si_sdri", "overlap_si_sdri", "stoi", "stoii", "pesq", "visqol", "dnsmos_p808", "speaker_cosine", "activity", "wer"
+    "si_sdri", "overlap_si_sdri", "stoi", "stoii", "pesq", "visqol", "dnsmos_p808", "speaker_cosine", "activity", "ter"
 ]
 # Per-interval outcomes: a score/extraction succeeded, eligibility excluded it,
 # the calculation is undefined, or the metric/speaker backend failed to execute.
 IntervalResultStatus: TypeAlias = Literal["scored", "ineligible", "undefined", "failed"]
-# Activity/WER outcomes apply to a full channel and its frame/word counts.
+# Activity and transcription outcomes apply to full-channel counts.
 CountResultStatus: TypeAlias = Literal["scored", "disabled", "unavailable", "failed"]
+TokenCountResultStatus: TypeAlias = CountResultStatus
+TokenType: TypeAlias = Literal["word", "character"]
 IntervalSource: TypeAlias = Literal["reference_utterance", "reference_overlap", "separated_utterance"]
 INTERVAL_METRICS: tuple[Metric, ...] = (
     "si_sdri",
@@ -34,7 +36,7 @@ INTERVAL_METRICS: tuple[Metric, ...] = (
     "dnsmos_p808",
     "speaker_cosine",
 )
-ALL_METRICS: tuple[Metric, ...] = (*INTERVAL_METRICS, "activity", "wer")
+ALL_METRICS: tuple[Metric, ...] = (*INTERVAL_METRICS, "activity", "ter")
 IMPROVEMENT_METRICS = frozenset({"si_sdri", "overlap_si_sdri", "stoii"})
 
 
@@ -273,27 +275,33 @@ class ActivityResult:
 
 
 @dataclass(frozen=True)
-class WordCounts:
+class TokenCounts:
     """Full-channel ASR agreement edits, including empty-reference insertions.
 
     Attributes:
-        substitutions: Reference words replaced by different separated-transcript words.
-        deletions: Reference words missing from the separated transcript.
-        insertions: Extra words in the separated transcript, including empty-reference cases.
-        reference_words: Total reference words, including hits, substitutions, and deletions.
+        substitutions: Reference tokens replaced by different separated-transcript tokens.
+        deletions: Reference tokens missing from the separated transcript.
+        insertions: Extra tokens in the separated transcript, including empty-reference cases.
+        reference_tokens: Total reference tokens, including hits, substitutions, and deletions.
+        token_type: Unit of tokenization selected for the language.
+        language: Resolved reference language code.
     """
 
     substitutions: int
     deletions: int
     insertions: int
-    reference_words: int
+    reference_tokens: int
+    token_type: TokenType
+    language: str
 
     def __post_init__(self) -> None:
-        """Reject impossible edit counts without imposing a WER upper bound."""
-        if min(self.substitutions, self.deletions, self.insertions, self.reference_words) < 0:
-            raise ValueError("Negative word counts")
-        if self.substitutions + self.deletions > self.reference_words:
-            raise ValueError("Substitutions and deletions exceed reference words")
+        """Reject impossible edit counts and missing language metadata."""
+        if not self.language or self.token_type not in ("word", "character"):
+            raise ValueError("Token counts require a language and token type")
+        if min(self.substitutions, self.deletions, self.insertions, self.reference_tokens) < 0:
+            raise ValueError("Negative edit counts")
+        if self.substitutions + self.deletions > self.reference_tokens:
+            raise ValueError("Substitutions and deletions exceed the reference count")
 
 
 @dataclass(frozen=True)
@@ -302,7 +310,7 @@ class Transcript:
 
     Attributes:
         raw: Original text returned by the ASR backend.
-        normalized: Text after the protocol's shared WER normalization.
+        normalized: Text after the protocol's TER normalization.
         language: Resolved ASR language code, or None when unavailable.
     """
 
@@ -312,35 +320,27 @@ class Transcript:
 
 
 @dataclass(frozen=True)
-class WordErrorResult:
-    """One channel's full-recording transcription comparison.
-
-    Recognizer/normalizer identities and settings live in config.
+class TokenErrorResult:
+    """One channel's token edit outcome for its transcript pair.
 
     Attributes:
         status: Outcome of the transcription comparison:
             scored: Edit counts were computed, including empty-reference cases
-                whose WER ratio is undefined.
-            disabled: WER was not requested.
+                whose error ratio is undefined.
+            disabled: The metric was not requested.
             unavailable: The separated channel is missing.
             failed: The ASR backend or edit-count calculation failed.
-        counts: Word edit counts present only for scored outcomes.
-        reference: Reference-channel transcript, or None when unavailable.
-        separated: Separated-channel transcript, or None when unavailable.
+        counts: Token edit counts present only for scored outcomes.
         reason: Explanation required for unavailable or failed outcomes.
     """
 
-    status: CountResultStatus = "disabled"
-    counts: WordCounts | None = None
-    reference: Transcript | None = None
-    separated: Transcript | None = None
+    status: TokenCountResultStatus = "disabled"
+    counts: TokenCounts | None = None
     reason: str | None = None
 
     def __post_init__(self) -> None:
-        """Require edit counts and both transcripts for a scored comparison."""
+        """Require edit counts exactly when the comparison was scored."""
         _validate_count_result(self.status, self.counts, self.reason)
-        if self.status == "scored" and (self.reference is None or self.separated is None):
-            raise ValueError("Scored WER requires both transcripts")
 
 
 def _validate_count_result(status: CountResultStatus, counts: object, reason: str | None) -> None:
@@ -348,7 +348,7 @@ def _validate_count_result(status: CountResultStatus, counts: object, reason: st
     if (status == "scored") != (counts is not None):
         raise ValueError("Only scored count results must contain counts")
     if status in ("unavailable", "failed") and not reason:
-        raise ValueError("Unavailable/failed count results require a reason")
+        raise ValueError("Unavailable and failed count results require a reason")
 
 
 @dataclass(frozen=True)
@@ -425,6 +425,8 @@ class ChannelResult:
         reference_vad_error: Reference VAD failure, retained when activity is disabled.
         separated_vad_error: Separated VAD failure, independent of reference detection.
         reference_vad: Raw speech intervals detected across the full reference channel.
+        reference_active_samples: Total raw reference VAD-active samples at 16 kHz,
+            or None when reference VAD is unavailable.
         separated_vad: Raw speech intervals detected across the full separated channel.
         reference_utterances: Reference speech regions after merging and duration filtering.
         separated_utterances: Separated speech regions after merging and duration filtering.
@@ -435,7 +437,9 @@ class ChannelResult:
             is still scored.
         metrics: Interval metric outcomes keyed by metric name, including availability.
         activity: Full-channel speech-activity comparison and frame counts.
-        wer: Full-channel transcription comparison and word edit counts.
+        reference_transcript: Full-channel reference text used by TER.
+        separated_transcript: Full-channel separated text used by TER.
+        ter: Token edit outcome for the transcript pair.
         prototype: Reference speaker prototype extraction outcome for this channel.
     """
 
@@ -444,6 +448,7 @@ class ChannelResult:
     reference_vad_error: str | None = None
     separated_vad_error: str | None = None
     reference_vad: tuple[Interval, ...] = ()
+    reference_active_samples: int | None = None
     separated_vad: tuple[Interval, ...] = ()
     reference_utterances: tuple[SpeechRegion, ...] = ()
     separated_utterances: tuple[SpeechRegion, ...] = ()
@@ -452,11 +457,21 @@ class ChannelResult:
         default_factory=lambda: {name: MetricResult() for name in INTERVAL_METRICS}
     )
     activity: ActivityResult = field(default_factory=ActivityResult)
-    wer: WordErrorResult = field(default_factory=WordErrorResult)
+    reference_transcript: Transcript | None = None
+    separated_transcript: Transcript | None = None
+    ter: TokenErrorResult = field(default_factory=TokenErrorResult)
     prototype: ReferencePrototypeExtractionResult = field(default_factory=ReferencePrototypeExtractionResult)
 
     def __post_init__(self) -> None:
-        """Require explicit statuses for every interval metric."""
+        """Require complete interval outcomes and consistent transcription measurements."""
+        if self.reference_active_samples is not None and self.reference_active_samples < 0:
+            raise ValueError("Negative reference VAD duration")
+        if self.ter.counts is not None:
+            reference, separated = self.reference_transcript, self.separated_transcript
+            if reference is None or separated is None:
+                raise ValueError("Scored TER requires both transcripts")
+            if reference.language != self.ter.counts.language or separated.language != reference.language:
+                raise ValueError("TER counts and transcripts must use the same resolved language")
         if set(self.metrics) != set(INTERVAL_METRICS):
             raise ValueError("Channel results require all interval metric statuses")
         for name in IMPROVEMENT_METRICS:
@@ -538,7 +553,7 @@ class RecordingResult:
             if self.sample_count is None or self.sample_count <= 0 or self.output_channels not in (("T",), ("T", "R")):
                 raise ValueError("Evaluated recordings require samples and T or T/R outputs")
             for result in self.channels.values():
-                outcomes = {**result.metrics, "activity": result.activity, "wer": result.wer}
+                outcomes = {**result.metrics, "activity": result.activity, "ter": result.ter}
                 for name, outcome in outcomes.items():
                     if name not in self.configuration.metrics:
                         if outcome.status != "disabled":

@@ -22,7 +22,7 @@ of at least 16,000 samples (one second) after resampling to 16 kHz.
 Evaluation includes the following metrics:
 1. **Separation Quality** - SI-SDRi, Speech Activity P/R/F1
 2. **Speaker Similarity** - Cosine similarity of speaker embeddings
-3. **Audio Quality & Perceptibility** - PESQ, STOI, ViSQOL, DNSMOS-P.808, WER
+3. **Audio Quality & Perceptibility** - PESQ, STOI, ViSQOL, DNSMOS-P.808, TER
 
 SI-SDRi is the primary reconstruction measure. PESQ, STOI, and ViSQOL are reported
 as absolute output scores. Absolute SI-SDR, mixture baselines, and STOI improvement
@@ -136,8 +136,8 @@ a zero-energy mixture baseline makes improvement unavailable. A quiet nonzero
 estimate must not be excluded merely because VAD detects no speech.
 
 DNSMOS and similarity have no separated-utterance candidates when the output has
-no qualifying speech. Full-channel transcription still runs. WER retains insertions
-for empty reference transcripts and deletions for missing words; ASR can itself
+no qualifying speech. Full-channel transcription still runs. TER retains insertions
+for empty reference transcripts and deletions for missing tokens. ASR can itself
 hallucinate, so VAD must not silently replace its text with an empty transcript.
 
 ## Separation Quality
@@ -264,48 +264,56 @@ We measure:
 1. Target DNSMOS: DNSMOS score for each Separated T channel utterance.
 2. Residual DNSMOS: DNSMOS score for each Separated R channel utterance.
 
-### WER
+### Token Error Rate
 
-Word Error Rate (WER) measures the transcription accuracy of the separated channels compared to the reference channels.
+Token Error Rate (TER) measures agreement between the reference and separated
+ASR transcripts for each channel. Use whitespace-delimited words for languages
+that normally separate words with spaces (WER). For languages such as Mandarin
+and Japanese, use Unicode code points, including normalized internal spaces
+(CER). Use only the token type selected by the resolved reference language.
 
-We measure:
+Normalize both transcripts with Unicode NFC, Unicode lowercase, deletion of
+Unicode punctuation (`P*`), and whitespace normalization using split/join, in
+that order. Retain symbols outside the punctuation categories. Record raw and
+normalized text, the recognizer and normalizer settings, the language and token
+type, and the substitutions, deletions, insertions, and reference token count.
 
-1. Target WER: WER between the separated and target transcriptions of the T channel.
-2. Residual WER: WER between the separated and residual transcriptions of the R channel.
-
-Apply the same normalization to both transcripts in this order: Unicode NFC,
-Unicode lowercase, removal of characters in Unicode punctuation categories
-(`P*`), and whitespace normalization using split/join. Remove punctuation rather
-than replacing it with spaces (for example, `can't` becomes `cant`); retain other
-symbols. Tokenize on whitespace. Record raw and normalized text and the
-normalizer identity with the recognizer configuration.
-
-These measurements express agreement with reference ASR, rather than human
-transcription accuracy. Whitespace WER has limited usefulness for languages whose
-words are not normally separated by spaces, including Chinese and Japanese; do
-not silently introduce language-specific tokenization between comparisons.
+For each reference channel, record speech duration as the sum of its raw
+VAD-active intervals in samples at 16 kHz. Use zero for a successful VAD with
+no speech and `null` when reference VAD is unavailable.
 
 ## Aggregation
 
 - Activity P/R/F1 can be aggregated across the evaluation set by summing up the true positives, false positives, and false negatives across all recordings and then calculating precision, recall, and F1 score from these aggregated counts.
-- WER can be aggregated across the evaluation set by summing up the substitutions, deletions, insertions, and reference word counts across all recordings and then calculating the overall WER from these aggregated counts.
+- For each channel and language, sum substitutions, deletions, insertions, and
+  reference tokens across scored comparisons. Language TER is the sum of the
+  edits divided by total reference tokens. A language with zero reference
+  tokens has `null` TER. Empty references still contribute insertions to their
+  language totals.
 - All other metrics can be aggregated across the evaluation set by averaging the per-utterance scores, regardless of the recording they belong to.
 
 Activity precision, recall, or F1 is `null` when its own denominator is zero.
-Corpus WER is `null` when total reference words are zero; otherwise include all
-insertions, including those from empty reference transcripts. A recording with
-zero reference words therefore still contributes insertions to a corpus with
-nonzero reference words. Never average recording-level WER or activity ratios.
+Overall TER is a speech-duration-weighted average of language TERs, separately
+for T and R. Within a channel, attribute each available reference activity
+duration to its resolved language and sum across recordings. Known durations
+with a resolved language contribute even when alignment failed. For the
+average, divide each language's reference activity duration by the sum of
+durations for languages with defined TER. Report the total known reference
+activity, the activity excluded from the average, and the count of channels
+with unknown activity within each channel's report. Unassigned durations are
+excluded from weighting. A scored comparison with unknown VAD duration still
+contributes token counts to its language. Overall TER is `null` when the total
+eligible duration is zero. Keep T and R token counts and durations independent.
 
 For each evaluation sample (consisting of the input mixture, reference, separated recordings),
 the evaluation CLI should output a JSON file with:
 1. Activity TP, FP, FN counts.
-2. Substitutions, deletions, insertions, and reference word counts.
+2. TER token counts, type, language, transcripts, and raw reference activity duration.
 3. List of per-utterance scores for all other metric measurements.
 
 When the evaluation CLI generates the summary report JSON, it should:
 1. Sum up all Activity TP, FP, FN counts across all evaluation samples and calculate the aggregated precision, recall, and F1 score.
-2. Sum up all substitutions, deletions, insertions, and reference word counts across all evaluation samples and calculate the aggregated WER from these counts.
+2. Report language-specific TER and activity-weighted overall TER separately for T and R.
 3. Average the per-utterance scores for all other metrics across all evaluation samples to obtain the aggregated scores.
    In addition to the mean, also compute the distribution (min, p10, q1, median, q3, p90, max).
 

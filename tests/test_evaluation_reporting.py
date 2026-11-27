@@ -36,9 +36,9 @@ from realtime_speech_separation.evaluation.types import (
     ReferenceEmbeddingExtractionResult,
     ReferencePrototypeExtractionResult,
     SpeechRegion,
+    TokenCounts,
+    TokenErrorResult,
     Transcript,
-    WordCounts,
-    WordErrorResult,
 )
 
 
@@ -48,7 +48,7 @@ def channel_result(
     metrics: dict[str, tuple[IntervalMetricResult, ...]] | None = None,
     available: bool = True,
     activity: ActivityResult | None = None,
-    wer: WordErrorResult | None = None,
+    ter: TokenErrorResult | None = None,
     prototype: ReferencePrototypeExtractionResult | None = None,
     **kwargs,
 ) -> ChannelResult:
@@ -61,11 +61,14 @@ def channel_result(
                 if available
                 else MetricResult("unavailable", reason="missing_output_channel")
             )
+    if ter is not None and ter.counts is not None:
+        kwargs.setdefault("reference_transcript", Transcript("Reference!", "reference", ter.counts.language))
+        kwargs.setdefault("separated_transcript", Transcript("Estimate", "estimate", ter.counts.language))
     return ChannelResult(
         status="available" if available else "unavailable",
         metrics=outcomes,
         activity=activity or ActivityResult(),
-        wer=wer or WordErrorResult(),
+        ter=ter or TokenErrorResult(),
         prototype=prototype or ReferencePrototypeExtractionResult(),
         **kwargs,
     )
@@ -115,11 +118,10 @@ def summary(*results: RecordingResult, **kwargs) -> dict:
     )
 
 
-def word_result(counts: WordCounts) -> WordErrorResult:
-    """Preserve raw/normalized transcript fields alongside synthetic edit counts."""
-    return WordErrorResult(
-        "scored", counts, Transcript("Reference!", "reference", "en"), Transcript("Estimate", "estimate", "en")
-    )
+def word_result(substitutions: int, deletions: int, insertions: int, reference_tokens: int) -> TokenErrorResult:
+    """Mark a synthetic English alignment as scored."""
+    counts = TokenCounts(substitutions, deletions, insertions, reference_tokens, "word", "en")
+    return TokenErrorResult("scored", counts)
 
 
 def test_pool_utterances_instead_of_recording_means() -> None:
@@ -215,21 +217,22 @@ def test_improvements_pool_paired_differences_and_keep_unpaired_output_scores() 
         channel_result(config, metrics={"si_sdri": (scored(2, input_score=1, output_score=4),)})
 
 
-def test_activity_and_wer_use_summed_counts_including_empty_reference_insertions() -> None:
-    config = EvaluationConfig(metrics=("activity", "wer"))
+def test_activity_and_ter_use_summed_counts_including_empty_reference_insertions() -> None:
+    config = EvaluationConfig(metrics=("activity", "ter"))
     first = recording(
         "a",
         configuration=config,
         target=channel_result(
             config,
             activity=ActivityResult("scored", ActivityCounts(1, 0, 0, 10)),
-            wer=word_result(WordCounts(0, 1, 0, 1)),
+            ter=word_result(0, 1, 0, 1),
+            reference_active_samples=1000,
         ),
         residual=channel_result(
             config,
             available=False,
             activity=ActivityResult("unavailable", reason="missing_output_channel"),
-            wer=WordErrorResult("unavailable", reason="missing_output_channel"),
+            ter=TokenErrorResult("unavailable", reason="missing_output_channel"),
         ),
         target_only=True,
     )
@@ -239,7 +242,7 @@ def test_activity_and_wer_use_summed_counts_including_empty_reference_insertions
         target=channel_result(
             config,
             activity=ActivityResult("scored", ActivityCounts(1, 8, 0, 10)),
-            wer=word_result(WordCounts(1, 0, 0, 9)),
+            ter=word_result(1, 0, 0, 9),
         ),
         residual=first.channels["R"],
         target_only=True,
@@ -250,7 +253,8 @@ def test_activity_and_wer_use_summed_counts_including_empty_reference_insertions
         target=channel_result(
             config,
             activity=ActivityResult("scored", ActivityCounts(0, 2, 0, 10)),
-            wer=word_result(WordCounts(0, 0, 3, 0)),
+            ter=word_result(0, 0, 3, 0),
+            reference_active_samples=0,
             reference_active=False,
         ),
         residual=first.channels["R"],
@@ -264,48 +268,106 @@ def test_activity_and_wer_use_summed_counts_including_empty_reference_insertions
     assert target["activity"]["f1"] == 4 / 14
     assert target["activity"]["coverage"]["scored_frames"] == 30
     assert target["activity"]["coverage"]["candidate_frames"] == 30
-    assert target["wer"]["wer"] == 0.5
-    assert target["wer"]["insertions"] == 3
-    assert target["wer"]["coverage"]["empty_reference_recordings"] == 1
+    assert target["ter"]["ter"] == 0.5
+    assert target["ter"]["languages"]["en"]["insertions"] == 3
+    assert target["ter"]["languages"]["en"]["empty_reference_recordings"] == 1
     assert target["inactive_reference_channels"] == 1
     assert target["active_output_frames_on_inactive_reference"] == 2
-    assert summary(third)["channels"]["T"]["wer"]["wer"] is None
+    assert summary(third)["channels"]["T"]["ter"]["ter"] is None
+
+
+def test_ter_language_weighting_keeps_target_and_residual_independent() -> None:
+    """Pool edits per language, renormalize over known eligible activity, and isolate T and R."""
+    config = EvaluationConfig(metrics=("ter",))
+
+    def channel(language, token_type, edits, activity):
+        """Create one scored channel with explicit language and reference activity."""
+        counts = TokenCounts(*edits, token_type, language)
+        outcome = TokenErrorResult("scored", counts)
+        return channel_result(config, ter=outcome, reference_active_samples=activity)
+
+    missing = TokenErrorResult("unavailable", reason="missing_output_channel")
+    failed = TokenErrorResult("failed", reason="separated_transcription_error")
+    rows = [
+        (channel("en", "word", (0, 1, 0, 4), 1000), channel("ja", "character", (1, 1, 0, 4), 1000)),
+        (channel("ja", "character", (1, 0, 0, 10), 3000), channel("en", "word", (1, 0, 0, 10), 4000)),
+        (
+            channel("en", "word", (0, 0, 1, 0), 0),
+            channel_result(config, available=False, ter=missing, reference_active_samples=6000),
+        ),
+        (channel("fr", "word", (0, 0, 2, 0), 2000), channel("ja", "character", (0, 0, 1, 0), 0)),
+        (channel("zh", "character", (0, 0, 0, 3), None), channel("ja", "character", (0, 0, 0, 1), None)),
+        (
+            channel_result(
+                config, ter=failed, reference_transcript=Transcript("Text", "text", "en"), reference_active_samples=1000
+            ),
+            channel_result(config, ter=failed, reference_active_samples=500),
+        ),
+    ]
+    results = [
+        recording(str(i), configuration=config, target=t, residual=r, target_only=r.status == "unavailable")
+        for i, (t, r) in enumerate(rows)
+    ]
+    assert parse_result(strict_json_dumps(results[0])) == results[0]
+    channels = summary(*results)["channels"]
+    target, residual = channels["T"]["ter"], channels["R"]["ter"]
+    assert target["ter"] == pytest.approx(0.26)
+    assert residual["ter"] == pytest.approx(0.2)
+    assert target["reference_active_samples"] == 7000
+    assert residual["reference_active_samples"] == 11500
+    assert target["weighted_reference_active_samples"] == residual["weighted_reference_active_samples"] == 5000
+    assert target["excluded_reference_active_samples"] == 2000
+    assert residual["excluded_reference_active_samples"] == 6500
+    assert target["unknown_reference_activity_recordings"] == residual["unknown_reference_activity_recordings"] == 1
+    assert target["languages"]["en"]["ter"] == 0.5
+    assert target["languages"]["en"]["weight"] == 0.4
+    assert residual["languages"]["en"]["weight"] == 0.8
+    assert residual["languages"]["ja"]["ter"] == 0.6
+    assert residual["languages"]["ja"]["token_type"] == "character"
+    assert residual["languages"]["ja"]["reference_tokens"] == 5
+    assert target["languages"]["fr"]["ter"] is None
+    assert target["languages"]["fr"]["insertions"] == 2
+    assert target["languages"]["fr"]["reference_activity_share"] == 2000 / 7000
+    assert target["languages"]["fr"]["weight"] == 0
+    assert target["languages"]["zh"]["ter"] == 0
+    assert target["languages"]["zh"]["weight"] == 0
 
 
 def test_zero_denominators_empty_distributions_and_missing_residuals() -> None:
-    config = EvaluationConfig(metrics=("stoi", "activity", "wer"))
+    config = EvaluationConfig(metrics=("stoi", "activity", "ter"))
     target = channel_result(
-        config, activity=ActivityResult("scored", ActivityCounts(0, 0, 0, 10)), wer=word_result(WordCounts(0, 0, 0, 0))
+        config, activity=ActivityResult("scored", ActivityCounts(0, 0, 0, 10)), ter=word_result(0, 0, 0, 0)
     )
     residual = channel_result(
         config,
         available=False,
         activity=ActivityResult("unavailable", reason="missing_output_channel"),
-        wer=WordErrorResult("unavailable", reason="missing_output_channel"),
+        ter=TokenErrorResult("unavailable", reason="missing_output_channel"),
     )
     result = summary(recording(configuration=config, target=target, residual=residual, target_only=True))
 
     assert result["recordings"]["target_only"] == 1
     assert result["channels"]["R"]["metrics"]["stoi"]["recordings_by_status"]["unavailable"] == 1
-    assert result["channels"]["T"]["wer"]["wer"] is None
+    assert result["channels"]["T"]["ter"]["ter"] is None
     assert all(result["channels"]["T"]["activity"][name] is None for name in ("precision", "recall", "f1"))
     assert result["channels"]["T"]["metrics"]["stoi"]["coverage"]["scored_per_candidate"] is None
     assert result["channels"]["R"]["metrics"]["stoi"]["distribution"]["mean"] is None
     assert json.loads(strict_json_dumps(result))
 
 
-def test_activity_and_wer_failures_preserve_other_scores_and_reduce_coverage() -> None:
-    config = EvaluationConfig(metrics=("activity", "wer", "stoi"))
+def test_activity_and_ter_failures_preserve_other_scores_and_reduce_coverage() -> None:
+    config = EvaluationConfig(metrics=("activity", "ter", "stoi"))
     target = channel_result(
         config,
         metrics={"stoi": (scored(0.8),)},
         activity=ActivityResult("failed", reason="vad_failed"),
-        wer=WordErrorResult("failed", reason="transcription_failed"),
+        ter=TokenErrorResult("failed", reason="transcription_failed"),
     )
     residual = channel_result(
         config,
         activity=ActivityResult("scored", ActivityCounts(1, 0, 0, 2)),
-        wer=word_result(WordCounts(0, 0, 0, 1)),
+        ter=word_result(0, 0, 0, 1),
+        reference_active_samples=1000,
     )
     record = recording(configuration=config, target=target, residual=residual, sample_count=1601)
     result = summary(record)
@@ -318,9 +380,9 @@ def test_activity_and_wer_failures_preserve_other_scores_and_reduce_coverage() -
         "scored_frames": 0,
         "scored_per_candidate_frame": 0,
     }
-    assert result["channels"]["T"]["wer"]["coverage"]["scored_per_candidate"] == 0
+    assert result["channels"]["T"]["ter"]["coverage"]["scored_per_candidate"] == 0
     assert result["channels"]["T"]["metrics"]["stoi"]["distribution"]["mean"] == 0.8
-    assert result["channels"]["R"]["wer"]["wer"] == 0
+    assert result["channels"]["R"]["ter"]["ter"] == 0
     assert result["recordings"]["failed"] == 1
     assert reuse(strict_json_dumps(record), record) is None
 
@@ -571,7 +633,7 @@ def test_malformed_legacy_or_interrupted_results_are_not_reused(payload: str) ->
         lambda data: data["configuration"].pop("package_version"),
         lambda data: data.update(evaluation_id="wrong"),
         lambda data: data.pop("channels"),
-        lambda data: data["channels"]["T"].pop("wer"),
+        lambda data: data["channels"]["T"].pop("ter"),
         lambda data: data["channels"]["T"]["metrics"].pop("stoi"),
         lambda data: data["channels"]["T"]["metrics"]["stoi"].update(status="disabled"),
         lambda data: data["channels"]["T"]["metrics"]["stoi"].update(
@@ -650,10 +712,10 @@ def test_grouping_selection_and_cached_result_provenance() -> None:
         lambda: SpeechRegion(Interval(0, 10), 11),
         lambda: SpeechRegion(Interval(0, 10), -1),
         lambda: ActivityCounts(1, 1, 1, 2),
-        lambda: WordCounts(2, 1, 0, 2),
-        lambda: WordCounts(0, 0, -1, 0),
+        lambda: TokenCounts(2, 1, 0, 2, "word", "en"),
+        lambda: TokenCounts(0, 0, -1, 0, "word", "en"),
         lambda: ActivityResult("failed"),
-        lambda: WordErrorResult("scored", WordCounts(0, 0, 0, 0)),
+        lambda: ChannelResult(ter=word_result(0, 0, 0, 0)),
         lambda: IntervalMetricResult(Interval(0, 8000), "reference_utterance", "undefined"),
         lambda: IntervalMetricResult(Interval(0, 8000), "reference_utterance", "scored"),
         lambda: EvaluationConfig(metrics=("unknown",)),
@@ -713,14 +775,14 @@ def test_recording_error_exclusions_distinguish_partial_empty_and_undefined() ->
 
 def test_count_measurement_error_exclusions() -> None:
     """Activity/ASR execution failures have recording exclusion reasons too."""
-    config = EvaluationConfig(metrics=("activity", "wer"))
+    config = EvaluationConfig(metrics=("activity", "ter"))
     target = channel_result(
         config,
         activity=ActivityResult("failed", reason="reference_vad_backend_error: runtime details"),
-        wer=WordErrorResult("failed", reason="asr_backend_error: runtime details"),
+        ter=TokenErrorResult("failed", reason="asr_backend_error: runtime details"),
     )
     result = summary(recording(configuration=config, target=target, residual=target))["channels"]["T"]
-    for metric, reason in (("activity", "reference_vad_backend_error"), ("wer", "asr_backend_error")):
+    for metric, reason in (("activity", "reference_vad_backend_error"), ("ter", "asr_backend_error")):
         assert result[metric]["recording_coverage"]["excluded_due_to_errors"] == 1
         assert result[metric]["recording_coverage"]["exclusion_reasons"] == {reason: 1}
 

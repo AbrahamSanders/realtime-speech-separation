@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     input_group.add_argument(
         "--asr_model_path",
         type=Path,
-        help="Local Whisper large-v3-turbo F16 model for WER. Defaults to the RTSS ASR cache.",
+        help="Local Whisper large-v3-turbo F16 model for TER. Defaults to the pywhispercpp download cache.",
     )
     input_group.add_argument(
         "--asr_language",

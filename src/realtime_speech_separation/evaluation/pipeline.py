@@ -7,8 +7,8 @@ from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
-from .asr import MODEL_NAME as ASR_MODEL_NAME
-from .asr import AsrBackendError, WhisperWer
+from .asr import MODEL_FILENAME as ASR_MODEL_FILENAME
+from .asr import AsrBackendError, WhisperAsr
 from .audio import MIN_RECORDING_SECONDS, AudioTriple, load_audio_triple
 from .metrics import DnsmosP808, MetricScore, Pesq, SiSdr, SpeakerCosine, Stoi, Visqol, centered_zero_energy
 from .reporting import compatible_result, content_digest, evaluation_identity, result_path, write_result
@@ -31,8 +31,8 @@ from .types import (
     RecordingError,
     RecordingResult,
     SpeechRegion,
+    TokenErrorResult,
     Transcript,
-    WordErrorResult,
 )
 from .vad import (
     ACTIVITY_FRAME_SAMPLES,
@@ -94,11 +94,11 @@ def create_pipeline(
     metrics = _resolve_metrics(metrics)
     adapters: dict[str, IntervalAdapter] = {}
     speaker_extractor = None
-    wer_adapter = None
+    asr_adapter = None
     # Import and initialize only requested metric families, before any output writes.
     try:
-        if "wer" in metrics:
-            wer_adapter = WhisperWer(asr_model_path, asr_language)
+        if "ter" in metrics:
+            asr_adapter = WhisperAsr(asr_model_path, asr_language)
         if "speaker_cosine" in metrics:
             model_path = cached_speaker_model() if speaker_model_path is None else speaker_model_path.expanduser()
             speaker_extractor = WeSpeaker(model_path)
@@ -125,10 +125,10 @@ def create_pipeline(
     parameters = {name: adapter.parameters for name, adapter in adapters.items()}
     if speaker_extractor is not None:
         model_digests[MODEL_NAME] = speaker_extractor.model_digest
-    if wer_adapter is not None:
-        model_digests[ASR_MODEL_NAME] = wer_adapter.model_digest
-        versions.update(wer_adapter.versions)
-        parameters["wer"] = wer_adapter.parameters
+    if asr_adapter is not None:
+        model_digests[ASR_MODEL_FILENAME] = asr_adapter.model_digest
+        versions.update(asr_adapter.versions)
+        parameters["asr"] = asr_adapter.parameters
     configuration = EvaluationConfig(
         metrics=metrics,
         parameters={
@@ -148,10 +148,10 @@ def create_pipeline(
         metric_backend_versions=versions,
         vad_backend_version=detector.backend_version,
         speaker_backend_version=speaker_extractor.backend_version if speaker_extractor is not None else None,
-        asr_backend_version=wer_adapter.backend_version if wer_adapter is not None else None,
+        asr_backend_version=asr_adapter.backend_version if asr_adapter is not None else None,
         model_digests=model_digests,
     )
-    return EvaluationPipeline(input_dir, configuration, detector, adapters, speaker_extractor, wer_adapter)
+    return EvaluationPipeline(input_dir, configuration, detector, adapters, speaker_extractor, asr_adapter)
 
 
 def _interval_result(
@@ -194,7 +194,7 @@ class EvaluationPipeline:
         detector: SpeechDetector,
         adapters: dict[str, IntervalAdapter],
         speaker_extractor: WeSpeaker | None = None,
-        wer_adapter: WhisperWer | None = None,
+        asr_adapter: WhisperAsr | None = None,
     ) -> None:
         """Keep shared resources and resolved identity; do not load audio yet."""
         self.input_dir = input_dir
@@ -203,7 +203,7 @@ class EvaluationPipeline:
         self.detector = detector
         self.adapters = adapters
         self.speaker_extractor = speaker_extractor
-        self.wer_adapter = wer_adapter
+        self.asr_adapter = asr_adapter
 
     def _source(self, path: Path) -> AudioSource:
         """Fingerprint bytes independently of decoding, retaining missing paths."""
@@ -292,7 +292,7 @@ class EvaluationPipeline:
                             vad_failed = True
                             logger.error("%s %s VAD failed for %s: %s", role, channel, separated, error)
                 for index, channel in enumerate(("T", "R")):
-                    scored = self._score_channel(
+                    scored = self._score_channel_metrics(
                         audio,
                         channel,
                         index,
@@ -301,11 +301,10 @@ class EvaluationPipeline:
                         baselines,
                         prototypes.get(channel),
                     )
-                    if self.wer_adapter is not None:
-                        wer = self._score_wer(audio, channel, index, scored, transcripts)
-                        if wer.status == "failed":
-                            logger.error("%s WER failed for %s: %s", channel, separated, wer.reason)
-                        scored = replace(scored, wer=wer)
+                    if self.asr_adapter is not None:
+                        scored = self._score_channel_ter(audio, channel, index, scored, transcripts)
+                        if scored.ter.status == "failed":
+                            logger.error("%s TER failed for %s: %s", channel, separated, scored.ter.reason)
                     channels[channel] = scored
                 result = RecordingResult(
                     inference_hash,
@@ -321,31 +320,41 @@ class EvaluationPipeline:
             results.append(result)
         return results, cached_paths
 
-    def _score_wer(
+    def _score_channel_ter(
         self,
         audio: AudioTriple,
         channel: Channel,
         index: int,
         prepared: ChannelResult,
         transcripts: dict[Channel, Transcript | str],
-    ) -> WordErrorResult:
-        """Reuse reference transcripts across variants and score independently of VAD."""
+    ) -> ChannelResult:
+        """Reuse one reference transcript per mixture/channel and one estimate per variant."""
         if prepared.status == "unavailable":
-            return WordErrorResult("unavailable", reason="missing_output_channel")
-        assert self.wer_adapter is not None
+            outcome = TokenErrorResult("unavailable", reason="missing_output_channel")
+            return replace(prepared, ter=outcome)
+        assert self.asr_adapter is not None
         if channel not in transcripts:
             reference_samples = audio.reference.samples[index]
             try:
-                transcripts[channel] = self.wer_adapter.transcribe_reference(reference_samples)
+                transcripts[channel] = self.asr_adapter.transcribe_reference(reference_samples)
             except AsrBackendError as exc:
                 transcripts[channel] = f"reference_{exc}"
         reference = transcripts[channel]
         if isinstance(reference, str):
-            return WordErrorResult("failed", reason=reference)
-        separated_samples = audio.separated.samples[index]
-        return self.wer_adapter.compare(reference, separated_samples)
+            outcome = TokenErrorResult("failed", reason=reference)
+            return replace(prepared, ter=outcome)
 
-    def _score_channel(
+        assert reference.language is not None
+        separated_samples = audio.separated.samples[index]
+        try:
+            separated = self.asr_adapter.transcribe_separated(separated_samples, reference.language)
+        except AsrBackendError as exc:
+            outcome = TokenErrorResult("failed", reason=f"separated_{exc}")
+            return replace(prepared, reference_transcript=reference, ter=outcome)
+        outcome = self.asr_adapter.score(reference, separated)
+        return replace(prepared, reference_transcript=reference, separated_transcript=separated, ter=outcome)
+
+    def _score_channel_metrics(
         self,
         audio: AudioTriple,
         channel: Channel,
