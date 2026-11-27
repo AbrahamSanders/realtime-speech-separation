@@ -1,6 +1,6 @@
 # Evaluation CLI implementation plan
 
-Stages 1–9 are implemented.
+Stages 1–10 are implemented.
 
 ## Objective and scope
 
@@ -1049,28 +1049,58 @@ outcome, and result reuse on rerun.
 
 ### Stage 10 — Finish reports, documentation, and integration
 
-- Complete full-protocol selection and the shared result/reuse/report contracts.
-  Handle no discovered mixtures/separations and all-invalid/all-ineligible runs
-  with useful diagnostics and zero-count reports where an inference hash is known.
-- Finish the recording CSV and full-set/dataset reports. Update the README,
-  architecture evaluation links (including `evaluation_protocol.md`), and output
-  consumers such as shell scripts and run-eval documentation. Document native
-  setup/assets, offline operation, subsets, naming/schema, coverage, and costs.
-- Document user-controlled CPU parallelism in the README, including runtime
-  environment variables such as `OMP_NUM_THREADS` set before launching evaluation.
-  RTSS does not explicitly configure thread counts. Check and describe backend
-  overrides: Silero 6.2.1 itself calls `torch.set_num_threads(1)` during import,
-  so environment variables alone do not override that backend-imposed setting.
+- Distinguish empty discovery from a run with invalid triples or empty interval
+  populations. Keep the recording CSV schema consistent for known empty groups.
+- Finish the CLI and consumer documentation. Fix the architecture link to
+  `evaluation-protocol.md` and document offline setup, dataset reports,
+  coverage, CPU costs, and backend thread controls.
 
-**Tests:** extend the Stage 4 CLI fixture to all metric families. Verify multiple
-nested mixtures/inference hashes, core/full selection, target-only output,
-empty distributions, exit statuses, and valid JSON/CSV. Check cached reruns,
-changed audio/configuration/model identities, and overwrite using that fixture.
-Run dataset-filtered summaries after a full-set run, using two-speaker and
-multiparty dataset paths with distinct known scores. Cached results must respect
-each selection and all reports must coexist. Check the full-set summary remains
-unchanged by subsequent dataset reports. Keep aggregation boundary cases
-in Stage 1 tests rather than duplicating them throughout integration tests.
+**Tests:** exercise all metric families together with nested mixtures, multiple
+inference hashes, target-only output, and core/full selection. Verify cache
+reuse and invalidation on source, settings, and model changes, plus forced
+overwrite. Check that filters for two-speaker and multiparty datasets reuse
+the applicable results and write separate JSON and CSV with known scores.
+
+**Implementation notes**
+
+- Stage 1 supplied the result and aggregation schema. Stage 4 already wired
+  result reuse, CSV and summary writing, zero-count coverage for known hashes,
+  and coexistence of full-set and filtered reports. Stages 5–9 documented
+  each metric's setup, and Stage 9 made `all` select the full protocol. Those
+  implementation tasks were removed from this stage after review.
+- A known inference hash comes from audio paired with a selected mixture.
+  An empty directory, unmatched filter, or selection containing only mixtures
+  without adjacent separations succeeds before backend preflight and produces no
+  reports. This assumes empty discovery is a successful no-op even when the
+  requested runtime or model assets are unavailable. When a hash is known,
+  all-invalid triples retain their error rows and exit nonzero. Empty or
+  all-ineligible interval populations retain their coverage and yield a
+  diagnostic without changing the exit status. An explicitly empty group
+  passed to the report writer has the same CSV headers and zero recording counts.
+- The development script explicitly requests the full protocol. The README
+  describes process-level CPU allocation and thread environment variables.
+  Silero VAD 6.2.1 sets PyTorch intra-op threads to one during import. DNSMOS
+  and WeSpeaker use ONNX Runtime defaults, and TER uses Whisper defaults.
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, shell syntax, and pytest passed
+in the `audio` environment on Python 3.12.13 (262 passed, six opt-in backend
+tests skipped). The pytest run used the local JiWER 4.0.0 and pywhispercpp 1.5.1
+runtimes. With `OMP_NUM_THREADS=4` and `MKL_NUM_THREADS=4`, a separate check
+observed four PyTorch intra-op threads before importing Silero VAD 6.2.1 and
+one afterward.
+
+The CPU smoke test ran `--metrics all` on temporary copies of two 60-second
+development triples from CallFriend and AMI. It used `--input_filter`,
+`--overwrite`, local model assets, and ViSQOL 3.3.3 with Protobuf 5.29.6. The
+isolated input tree contained the six WAVs. Every metric family produced a
+score on both channels across the selected recordings, the JSON and CSV
+reported two processed separations, and the rerun reused both results. On this
+host, with the process launched on eight logical CPUs, the fresh run took
+about 303 seconds and peaked at 3.7 GiB RSS. The cached rerun took about seven
+seconds, including backend preflight. The development shell script was checked
+with `bash -n`; its GPU inference stage was outside this CPU smoke test.
 
 ## Validation during implementation
 

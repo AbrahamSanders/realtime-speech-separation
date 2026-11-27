@@ -139,10 +139,20 @@ to the specific inference configuration used. This ensures reproducibility and t
 
 ## Evaluation Pipeline
 
-Evaluation is performed using the Evaluation CLI `rtss.eval` (points to [eval_cli.py](../src/realtime_speech_separation/eval_cli.py)).
-Usage is shown in [README.md](../README.md), and the evaluation protocol is described in [evaluation_protocol.md](evaluation_protocol.md).
+The `rtss.eval` CLI discovers aligned mixture, reference, and separated triples
+and groups results by inference hash. The CPU pipeline uses the selected metric
+backends and shares reference VAD, baselines, speaker prototypes, and transcripts
+across inference variants of each mixture. Reporting writes per-separation JSONs
+and pools the selected results into JSON and recording CSV reports.
+[CLI](../src/realtime_speech_separation/eval_cli.py) ·
+[Pipeline](../src/realtime_speech_separation/evaluation/pipeline.py) ·
+[Reporting](../src/realtime_speech_separation/evaluation/reporting.py)
 
-[eval_inference_0.03.sh](../eval_inference_0.03.sh) chains the extraction of evaluation data from the source audio for 3% of the dev set, 
-running inference, and computing the evaluation metrics with the evaluation CLI. This script requires a GPU to run, since it performs inference before evaluation.
+See the evaluation protocol for metric definitions and aggregation rules, and the
+README for setup, metric selection, and report formats.
+[Evaluation protocol](evaluation-protocol.md) · [CLI usage](../README.md#evaluation-cli)
 
-In-depth description of the evaluation pipeline output can be found in the [run-eval skill](../.agents/skills/run-eval/SKILL.md).
+The development script extracts 3% of the dev set, runs GPU inference, and then
+runs the full evaluation protocol on CPU using the provisioned backends and
+assets. [Development script](../eval_inference_0.03.sh) ·
+[Run-eval workflow](../.agents/skills/run-eval/SKILL.md)

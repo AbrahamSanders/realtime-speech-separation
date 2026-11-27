@@ -1,5 +1,6 @@
 """Offline reporting contracts using hand-built counts and interval results."""
 
+import csv
 import json
 from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
@@ -18,6 +19,7 @@ from realtime_speech_separation.evaluation.reporting import (
     selection_identity,
     strict_json_dumps,
     summarize_results,
+    write_reports,
     write_result,
 )
 from realtime_speech_separation.evaluation.types import (
@@ -703,6 +705,23 @@ def test_grouping_selection_and_cached_result_provenance() -> None:
         summary(first, first)
     with pytest.raises(ValueError, match="selected"):
         summary(first, cached_result_paths=(second.sources.separated.path,))
+
+
+def test_empty_report_keeps_recording_csv_schema(tmp_path: Path) -> None:
+    """An explicitly known empty group has zero counts and the complete CSV header."""
+    record = recording()
+    kwargs = {"configuration": record.configuration, "inference_hash": record.inference_hash}
+    write_reports(tmp_path, [record], **kwargs)
+    (csv_path,) = tmp_path.glob("metrics_*.csv")
+    with csv_path.open(newline="") as stream:
+        header, _ = csv.reader(stream)
+
+    write_reports(tmp_path, [], **kwargs)
+    with csv_path.open(newline="") as stream:
+        assert list(csv.reader(stream)) == [header]
+    (summary_path,) = tmp_path.glob("summary_*.json")
+    summary = json.loads(summary_path.read_text())
+    assert all(count == 0 for count in summary["recordings"].values())
 
 
 @pytest.mark.parametrize(

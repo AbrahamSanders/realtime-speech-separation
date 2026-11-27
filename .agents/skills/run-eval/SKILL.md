@@ -63,11 +63,13 @@ rtss.eval \
     --overwrite
 ```
 
-`--metrics all` (the default) requests the full protocol and rejects unavailable
-metrics. Use `core` for utterance and overlap SI-SDRi, activity, STOI, and STOIi,
-or select individual metrics, for example `--metrics si_sdri activity stoi`.
-Subsets are marked as partial protocol evaluations. See the
-[README](../../../README.md#evaluation-cli) for current availability and CLI usage.
+`--metrics all` (the default) runs the full protocol after the native backends and
+model assets are provisioned. Use `core` for utterance and overlap SI-SDRi,
+activity, STOI, and STOIi, or select individual metrics with
+`--metrics si_sdri activity stoi`. Subsets are marked as partial evaluations.
+Consult the README for backend setup, offline use, and CPU thread controls.
+[Evaluation CLI](../../../README.md#evaluation-cli) ·
+[CPU cost and parallelism](../../../README.md#cpu-cost-and-parallelism)
 
 Use `--input_filter` to constrain processing and reports, including reused results.
 For development smoke tests, first copy triples to a temporary directory, then
@@ -75,8 +77,9 @@ use `--input_filter` and `--overwrite` there. `--overwrite` recomputes results;
 otherwise reuse requires matching source hashes and evaluation configuration,
 structural compatibility, and no VAD, metric, speaker, or ASR backend failure.
 Undefined scores and ineligible intervals remain reusable. Summaries are rebuilt
-for the current selection. Nonzero exit status indicates invalid inputs,
-configuration errors, file I/O errors, or requested backend failures.
+for the current selection. An empty selection succeeds before model preflight.
+Nonzero exit status indicates invalid triples, configuration errors, file I/O
+errors, or requested backend failures.
 
 ## Interpret the results
 
@@ -103,9 +106,10 @@ input_dir/
 Inference writes `args_<inference_hash>.json`. Evaluation results retain that hash
 and add an evaluation ID covering package version, selected metrics, settings,
 VAD/metric/speaker/ASR backend versions, and model digests. Source audio hashes
-are separate reuse keys. Filtered reports replace `all` with a selection digest
-and coexist with full-set reports; the summary records filter terms and selected
-mixture paths.
+are separate reuse keys. Run an unfiltered evaluation for the full-set report,
+then rerun with the same metric settings and one `--input_filter` per dataset.
+Filtered reports replace `all` with a selection digest and coexist with full-set
+reports. The summary records filter terms and selected mixture paths.
 
 Per-separation JSON contains source/configuration provenance, T/R availability,
 raw VAD intervals and utterances, separate reference/separated VAD errors,
@@ -113,11 +117,12 @@ interval scores with statuses/reasons and paired improvement components,
 activity/edit counts, and missing-output diagnostics. Mono output is target-only;
 residual measurements are explicitly unavailable. Disabled metrics are explicit.
 
-Summary JSON pools interval scores and sums raw activity/edit counts before
-computing ratios. It includes distributions, metric-specific coverage and reasons,
-and processed/invalid/reused/failed recording counts. The CSV has one row per
-separation with channel statuses, scalar summaries, raw counts, and coverage;
-its recording means must not be averaged to reconstruct corpus scores.
+Summary JSON pools interval scores and sums raw activity and edit counts. It
+includes distributions, metric and recording coverage, exclusions by reason, and
+processed/invalid/reused/failed recording counts. TER is pooled by language and
+then weighted by reference activity within each channel. The CSV has one row per
+separation with channel statuses, scalar summaries, raw counts, and coverage.
+Use the summary JSON for corpus scores.
 
 Metric definitions and aggregation rules live in the
 [evaluation protocol](../../../docs/evaluation-protocol.md).

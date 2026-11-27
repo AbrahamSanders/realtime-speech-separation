@@ -1,4 +1,4 @@
-"""Synthetic end-to-end core CLI fixture with offline VAD and metric resources."""
+"""Synthetic end-to-end CLI tests with offline evaluation resources."""
 
 import csv
 import json
@@ -14,10 +14,11 @@ from realtime_speech_separation.eval_cli import main
 from realtime_speech_separation.evaluation import pipeline
 from realtime_speech_separation.evaluation.asr import AsrBackendError
 from realtime_speech_separation.evaluation.metrics import CHARACTER_TOKEN_LANGUAGES, MetricScore
-from realtime_speech_separation.evaluation.reporting import parse_result, result_path
+from realtime_speech_separation.evaluation.reporting import parse_result, result_path, selection_identity
 from realtime_speech_separation.evaluation.speaker import MODEL_NAME, WeSpeaker
 from realtime_speech_separation.evaluation.types import (
     ALL_METRICS,
+    INTERVAL_METRICS,
     Interval,
     TokenCounts,
     TokenErrorResult,
@@ -269,25 +270,6 @@ def test_changed_audio_configuration_and_malformed_results_recompute(tmp_path, c
     assert len(results_in(tmp_path)) == 2
 
 
-def test_filtered_cached_reports_coexist_with_full_set(tmp_path, core_runtime) -> None:
-    """Only reached cached results contribute, preserving the earlier full-set report."""
-    write_triple(tmp_path / "DatasetA")
-    write_triple(tmp_path / "DatasetB", channels=1)
-    args = ["--input_dir", str(tmp_path), "--metrics", "stoi"]
-    assert main(args) == 0
-    (full,) = tmp_path.glob("summary_*_all.json")
-    saved = full.read_bytes()
-    count = len(core_runtime.scores)
-    assert main([*args, "--input_filter", "DATASETA"]) == 0
-    assert len(core_runtime.scores) == count
-    assert full.read_bytes() == saved
-    (selected,) = [path for path in tmp_path.glob("summary_*.json") if path != full]
-    summary = json.loads(selected.read_text())
-    assert summary["recordings"]["total"] == summary["recordings"]["reused"] == 1
-    assert summary["selection"]["filter_terms"] == ["dataseta"]
-    assert summary["selection"]["mixture_paths"] == ["DatasetA/call_name.wav"]
-
-
 @pytest.mark.parametrize("failure", ["metric", "reference_vad", "output_vad"])
 def test_backend_failure_isolation_and_failed_result_retry(tmp_path, core_runtime, failure) -> None:
     """Failures return nonzero, preserve independent outcomes, and cannot be reused."""
@@ -444,7 +426,7 @@ def test_dnsmos_companion_digest_controls_result_reuse(tmp_path, core_runtime) -
 
 
 @pytest.mark.parametrize(("metric", "vad_identifier"), [("visqol", 1), ("dnsmos_p808", 3)])
-def test_cli_checks_detected_activity_before_scoring(tmp_path, core_runtime, metric, vad_identifier) -> None:
+def test_cli_checks_detected_activity_before_scoring(tmp_path, core_runtime, metric, vad_identifier, caplog) -> None:
     """Merged gaps do not count toward the minimum, and the exact boundary qualifies."""
     write_triple(tmp_path, channels=1, sample_count=64000)
     args = ["--input_dir", str(tmp_path), "--metrics", metric]
@@ -457,6 +439,11 @@ def test_cli_checks_detected_activity_before_scoring(tmp_path, core_runtime, met
     assert (candidate.status, candidate.reason) == ("ineligible", "insufficient_activity")
     assert not core_runtime.scores and not core_runtime.dnsmos_scores
     assert record.configuration.parameters[metric]["min_active_samples"] == 48000
+    assert "No eligible intervals for inference hash" in caplog.text
+    (summary_file,) = tmp_path.glob("summary_*.json")
+    measurement = json.loads(summary_file.read_text())["channels"]["T"]["metrics"][metric]
+    assert measurement["coverage"]["eligible"] == measurement["coverage"]["scored"] == 0
+    assert measurement["distribution"]["mean"] is None
 
     core_runtime.vad_intervals[vad_identifier] = (Interval(0, 24000), Interval(32000, 56000))
     assert main([*args, "--overwrite"]) == 0
@@ -480,6 +467,7 @@ def test_cli_checks_detected_activity_before_scoring(tmp_path, core_runtime, met
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_ter_model_errors_fail_before_processing(tmp_path, core_runtime, selection, corrupt, caplog) -> None:
     """Reject invalid explicit model paths before processing requested ASR metrics."""
+    write_triple(tmp_path)
     model_path = tmp_path / "test.bin"
     if corrupt:
         model_path.write_bytes(b"corrupt model")
@@ -492,7 +480,9 @@ def test_ter_model_errors_fail_before_processing(tmp_path, core_runtime, selecti
 @pytest.fixture
 def asr_runtime(core_runtime, monkeypatch):
     """Inject a deterministic full-channel adapter at the pipeline's preflight boundary."""
-    state = SimpleNamespace(references=[], separations=[], scores=[], fail=0, detected_residual="fr")
+    state = SimpleNamespace(
+        references=[], separations=[], scores=[], fail=0, detected_residual="fr", model_digest="whisper-a"
+    )
 
     class FakeWhisperAsr:
         """Make channel assignment, failures, and provenance visible to the CLI tests."""
@@ -503,7 +493,7 @@ def asr_runtime(core_runtime, monkeypatch):
             state.path = path
             self.language = language
             self.backend_version = "test-whisper"
-            self.model_digest = "whisper-a"
+            self.model_digest = state.model_digest
             self.parameters = {"language_override": language}
 
         def transcribe_reference(self, waveform):
@@ -540,6 +530,123 @@ def asr_runtime(core_runtime, monkeypatch):
     monkeypatch.setattr(pipeline, "WhisperAsr", FakeWhisperAsr)
     monkeypatch.setattr(pipeline, "Ter", FakeTer)
     return state
+
+
+def test_full_protocol_selection_reports_and_reuse(tmp_path, core_runtime, asr_runtime) -> None:
+    """Score every family and pool only the separations reached by each dataset filter."""
+    primary, secondary = "primary_with_suffix", "secondary"
+    callfriend = write_triple(
+        tmp_path / "CallFriend_eng" / "call" / "target_channel_0", variants=(primary, secondary), sample_count=64000
+    )
+    mono_output = callfriend.with_name(f"{callfriend.stem}_separated_{secondary}.wav")
+    stereo_samples, rate = sf.read(mono_output, dtype="float32")
+    sf.write(mono_output, stereo_samples[:, 0], rate, subtype="FLOAT")
+    ami = write_triple(
+        tmp_path / "amicorpus_one_vs_all" / "meeting" / "target_channel_0",
+        variants=(primary,),
+        sample_count=64000,
+    )
+    ami_output = ami.with_name(f"{ami.stem}_separated_{primary}.wav")
+    ami_samples, rate = sf.read(ami_output, dtype="float32")
+    sf.write(ami_output, ami_samples + 0.25, rate, subtype="FLOAT")
+    core_runtime.vad_intervals = {marker: (Interval(0, 48000),) for marker in (1, 2, 3, 4)}
+    core_runtime.metric_parameters = {name: {"min_active_samples": 48000} for name in ("visqol", "dnsmos_p808")}
+    core_runtime.speaker_embeddings[4.25] = (0, 1)
+    args = ["--input_dir", str(tmp_path), "--speaker_model_path", str(tmp_path / "speaker.onnx")]
+
+    assert main(args) == 0
+    assert core_runtime.loads == dict.fromkeys(
+        ("vad", "si_sdr", "stoi", "pesq", "visqol", "dnsmos_p808", "speaker", "asr"), 1
+    )
+    records = results_in(tmp_path)
+    (evaluation_id,) = {record.evaluation_id for record in records}
+    assert Counter(record.inference_hash for record in records) == {primary: 2, secondary: 1}
+    for record in records:
+        assert set(record.configuration.metrics) == set(ALL_METRICS)
+        assert record.configuration.parameters["protocol_scope"] == "full"
+        for channel_name in record.output_channels:
+            channel = record.channels[channel_name]
+            assert channel.activity.status == channel.ter.status == "scored"
+            assert set(channel.metrics) == set(INTERVAL_METRICS)
+            for metric in channel.metrics.values():
+                assert [item.status for item in metric.interval_results] == ["scored"]
+
+    def read_reports(inference_hash, *terms):
+        """Read the paired summary and recording report for one selection."""
+        suffix = f"{inference_hash}_{evaluation_id}_{selection_identity(terms)}"
+        summary = json.loads((tmp_path / f"summary_{suffix}.json").read_text())
+        with (tmp_path / f"metrics_{suffix}.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        return summary, rows
+
+    full, rows = read_reports(primary)
+    assert full["recordings"]["processed"] == 2
+    assert full["channels"]["R"]["metrics"]["speaker_cosine"]["distribution"]["mean"] == pytest.approx(0.5)
+    rows_by_mixture = {row["mixture"]: row for row in rows}
+    ami_row = rows_by_mixture[ami.relative_to(tmp_path).as_posix()]
+    assert ami_row["T_ter_reference_tokens"] == "1"
+    assert ami_row["T_activity_scored_frames"] == "40"
+    assert all(None not in row for row in rows)
+    other, (mono_row,) = read_reports(secondary)
+    assert other["recordings"]["processed"] == other["recordings"]["target_only"] == 1
+    assert mono_row["R_status"] == mono_row["R_ter_status"] == "unavailable"
+    assert mono_row["R_visqol_mean"] == ""
+
+    all_reports = {path: path.read_bytes() for path in tmp_path.glob("*_all.*")}
+    scored_waveforms = len(core_runtime.scores)
+    transcriptions = len(asr_runtime.separations)
+    for term, mixture, cosine, expected_hashes in (
+        ("CALLFRIEND_ENG", callfriend, 1, (primary, secondary)),
+        ("amicorpus_one_vs_all", ami, 0, (primary,)),
+    ):
+        assert main([*args, "--input_filter", term]) == 0
+        for inference_hash in expected_hashes:
+            summary, (row,) = read_reports(inference_hash, term)
+            relative = mixture.relative_to(tmp_path).as_posix()
+            assert summary["selection"] == {"filter_terms": [term.lower()], "mixture_paths": [relative]}
+            assert summary["recordings"]["total"] == summary["recordings"]["reused"] == 1
+            assert row["mixture"] == relative
+            if inference_hash == primary:
+                measurement = summary["channels"]["R"]["metrics"]["speaker_cosine"]
+                assert measurement["distribution"]["mean"] == pytest.approx(cosine)
+                assert float(row["R_speaker_cosine_mean"]) == pytest.approx(cosine)
+    assert len(list(tmp_path.glob("summary_*.json"))) == len(list(tmp_path.glob("metrics_*.csv"))) == 5
+    assert len(core_runtime.scores) == scored_waveforms
+    assert len(asr_runtime.separations) == transcriptions
+    assert all(path.read_bytes() == payload for path, payload in all_reports.items())
+
+    assert main([*args, "--metrics", "all"]) == 0
+    assert read_reports(primary)[0]["recordings"]["reused"] == 2
+    assert len(asr_runtime.separations) == transcriptions
+    assert main([*args, "--metrics", "core"]) == 0
+    core_metrics = {"activity", "si_sdri", "overlap_si_sdri", "stoi", "stoii"}
+    core_records = [record for record in results_in(tmp_path) if set(record.configuration.metrics) == core_metrics]
+    assert len(core_records) == 3
+    assert all(record.configuration.parameters["protocol_scope"] == "partial" for record in core_records)
+    assert all(record.channels["T"].metrics["pesq"].status == "disabled" for record in core_records)
+    assert len(asr_runtime.separations) == transcriptions
+
+    # Changing one separation recomputes only that result under the same evaluation ID.
+    sf.write(ami_output, ami_samples + 0.125, rate, subtype="FLOAT")
+    assert main(args) == 0
+    assert read_reports(primary)[0]["recordings"]["reused"] == 1
+    assert read_reports(secondary)[0]["recordings"]["reused"] == 1
+    assert len(asr_runtime.separations) == transcriptions + 2
+
+    # A setting and a model identity each get separate reports and invalidate all results.
+    configured_args = [*args, "--asr_language", "en"]
+    for model_digest in ("whisper-a", "whisper-b"):
+        asr_runtime.model_digest = model_digest
+        asr_runtime.separations.clear()
+        assert main(configured_args) == 0
+        assert len(asr_runtime.separations) == 5
+    assert len({record.evaluation_id for record in results_in(tmp_path)}) == 4
+    asr_runtime.separations.clear()
+    assert main(configured_args) == 0
+    assert not asr_runtime.separations
+    assert main([*configured_args, "--overwrite"]) == 0
+    assert len(asr_runtime.separations) == 5
+    assert len({record.evaluation_id for record in results_in(tmp_path)}) == 4
 
 
 def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
@@ -806,6 +913,7 @@ def test_speaker_target_only_preserves_reference_prototype_coverage(tmp_path, co
 
 def test_speaker_cache_failure_fails_preflight(tmp_path, core_runtime, monkeypatch, caplog) -> None:
     """A failed cache download stops the run before loading runtimes or writing results."""
+    write_triple(tmp_path)
 
     def fail_cache():
         """Simulate failed model provisioning before loading the extractor."""
@@ -815,7 +923,7 @@ def test_speaker_cache_failure_fails_preflight(tmp_path, core_runtime, monkeypat
     assert main(["--input_dir", str(tmp_path), "--metrics", "speaker_cosine"]) == 1
     assert "Cannot cache WeSpeaker model" in caplog.text
     assert not core_runtime.loads
-    assert not list(tmp_path.iterdir())
+    assert not list(tmp_path.glob("*.json"))
 
 
 def test_missing_backend_fails_preflight_without_writes(tmp_path, core_runtime, monkeypatch, caplog) -> None:
@@ -843,13 +951,28 @@ def test_adapter_requires_minimum_activity_at_preflight(tmp_path, core_runtime, 
     assert not list(tmp_path.glob("*.json"))
 
 
-def test_empty_selection_and_permutation_rejection(tmp_path, core_runtime) -> None:
-    """An empty selected corpus succeeds; permutation remains a configuration error."""
-    assert main(["--input_dir", str(tmp_path), "--metrics", "activity"]) == 0
-    assert core_runtime.loads == {"vad": 1}
-    assert not list(tmp_path.iterdir())
+def test_empty_selection_and_permutation_rejection(tmp_path, core_runtime, caplog, monkeypatch) -> None:
+    """Empty discovery skips backend preflight; permutation still fails argument parsing."""
+
+    def unexpected_preflight(*args, **kwargs):
+        """Fail if discovery loads the default ASR model without any work."""
+        pytest.fail("Evaluation backend loaded for an empty selection")
+
+    monkeypatch.setattr(pipeline, "WhisperAsr", unexpected_preflight)
+    args = ["--input_dir", str(tmp_path)]
+    assert main(args) == 0
+    assert "No mixture audio files matched the selection" in caplog.text
+
+    mixture = write_triple(tmp_path)
+    assert main([*args, "--input_filter", "nonexistent_dataset"]) == 0
+    mixture.with_name(f"{mixture.stem}_separated_config_with_suffix.wav").unlink()
+    caplog.clear()
+    assert main(args) == 0
+    assert "No separated audio found beside 1 of 1 selected mixture" in caplog.text
+    assert not core_runtime.loads
+    assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
     with pytest.raises(SystemExit) as exc:
-        main(["--input_dir", str(tmp_path), "--compute_permutation"])
+        main([*args, "--compute_permutation"])
     assert exc.value.code == 2
 
 
@@ -896,7 +1019,7 @@ def test_silent_outputs_keep_missing_utterance_diagnostics(tmp_path, core_runtim
     assert target.metrics["si_sdri"].status == "disabled"
 
 
-def test_no_speech_and_all_invalid_reports(tmp_path, core_runtime) -> None:
+def test_no_speech_and_all_invalid_reports(tmp_path, core_runtime, caplog) -> None:
     """Known inference IDs retain zero-count reports for empty candidate populations."""
     write_triple(tmp_path)
     for path in tmp_path.glob("*.wav"):
@@ -908,6 +1031,7 @@ def test_no_speech_and_all_invalid_reports(tmp_path, core_runtime) -> None:
     summary = json.loads(summary_file.read_text())
     assert summary["channels"]["T"]["metrics"]["si_sdri"]["distribution"]["mean"] is None
     assert summary["channels"]["T"]["activity"]["precision"] is None
+    assert "No eligible intervals for inference hash" in caplog.text
     assert not core_runtime.scores
     (record,) = results_in(tmp_path)
     assert record.reference_overlap == ()
@@ -916,6 +1040,13 @@ def test_no_speech_and_all_invalid_reports(tmp_path, core_runtime) -> None:
     summary = json.loads(summary_file.read_text())
     assert summary["recordings"]["invalid"] == 1
     assert summary["recordings"]["processed"] == 0
+    assert "No valid audio triples for inference hash config_with_suffix (1 invalid)" in caplog.text
+    (csv_file,) = tmp_path.glob("metrics_*.csv")
+    with csv_file.open(newline="") as stream:
+        (row,) = csv.DictReader(stream)
+    assert row["status"] == "invalid"
+    assert row["error_path"] == "call_name_reference.wav"
+    assert row["T_stoi_scored"] == "0"
 
 
 def test_ambiguous_outputs_and_missing_directory_fail(tmp_path, core_runtime, caplog) -> None:
@@ -975,6 +1106,7 @@ def test_metric_selection_resolves_once(tmp_path, core_runtime, monkeypatch) -> 
     """Pipeline construction owns selection expansion and preflight validation."""
     from unittest.mock import Mock
 
+    write_triple(tmp_path)
     resolve = Mock(wraps=pipeline._resolve_metrics)
     monkeypatch.setattr(pipeline, "_resolve_metrics", resolve)
     assert main(["--input_dir", str(tmp_path), "--metrics", "core"]) == 0

@@ -77,10 +77,12 @@ rtss.eval \
     --metrics core
 ```
 
-`core` runs a partial evaluation: utterance and overlap SI-SDRi, speech activity,
-STOI, and STOI improvement. Select individual metrics with, for example,
-`--metrics si_sdri activity stoi`. The default `--metrics all` requests the full
-[protocol](docs/evaluation-protocol.md). Requested metrics never fall back silently.
+`core` runs utterance and overlap SI-SDRi, speech activity, STOI, and STOI
+improvement. Select individual metrics with `--metrics si_sdri activity stoi`,
+or extend the core set with `--metrics core pesq`. The default `--metrics all`
+runs the full protocol and requires the native ViSQOL binding and model assets
+described below. Metric subsets are marked as partial evaluations.
+[Evaluation protocol](docs/evaluation-protocol.md)
 
 Evaluation uses the supplied mixture, reference, and separated audio and packaged
 Silero VAD on CPU. Enrollment and dataset metadata are unnecessary. Channels keep
@@ -88,19 +90,57 @@ their target/residual assignment; target-only output is supported. Evaluation
 resamples the audio to 16 kHz. The three files must already be aligned and
 must have equal lengths of at least one second after resampling.
 
-Per-separation results are written beside the mixture as
-`<file_id>_results_<inference_hash>_<evaluation_id>.json`. Reports in `input_dir`
-are named `summary_<inference_hash>_<evaluation_id>_<selection_id>.json` and
-`metrics_<inference_hash>_<evaluation_id>_<selection_id>.csv`. The evaluation ID
-identifies settings and runtime/model versions; the selection ID is `all` or a
-filter digest. Summaries pool interval scores and activity counts; the CSV has
-one row per separation. Dataset-filtered reports coexist with full-set reports.
-Results are reused only when the source content and configuration match and no
-VAD, metric, speaker, or ASR backend failed. Invalid inputs and failures in any
-of these backends return a nonzero exit status. Undefined scores and ineligible
-intervals retain explicit reasons and coverage. Each channel measurement also
-reports recording participation and error exclusions with reason counts; partial
-interval failures preserve the remaining scores.
+#### Reports and dataset selections
+
+| Output | Location and filename | Contents |
+| --- | --- | --- |
+| Separation result | Beside the mixture, `<file_id>_results_<inference_hash>_<evaluation_id>.json` | Source fingerprints, fixed T/R availability, VAD bounds, interval scores and reasons, activity and edit counts, transcripts, and speaker prototype coverage |
+| Summary | In `input_dir`, `summary_<inference_hash>_<evaluation_id>_<selection_id>.json` | Pooled intervals and raw counts, per-channel recording and metric coverage, exclusions, and selection provenance |
+| Recording CSV | In `input_dir`, `metrics_<inference_hash>_<evaluation_id>_<selection_id>.csv` | One row per separation with T/R statuses, means, counts, and coverage. Blank scores indicate an unavailable value. |
+
+The evaluation ID covers the package version, resolved metrics and settings,
+backend versions, and model digests. The selection ID is `all` for an unfiltered
+run or a digest of the case-insensitive filter terms. Run on the full set first,
+then use the same settings with `--input_filter CallFriend_eng_s` or
+`--input_filter amicorpus_one_vs_all` for separate dataset reports. Each report
+includes only separations reached by its selection, and the files coexist.
+Multiple filter terms match if any term occurs in the mixture path.
+
+Reuse requires compatible results with matching input fingerprints and settings
+and no VAD, metric, speaker, or ASR failure. Nonempty runs check backend and
+model versions even when every result is cached. Summaries are rebuilt from
+the selected results on each run. Invalid triples and backend failures yield a
+nonzero exit status. Known inference hashes still receive reports for all-invalid
+audio or empty metric populations. An empty selection returns success before
+model preflight and report writing. Undefined scores and ineligible
+intervals carry explicit reasons. Use the pooled summary for corpus scores.
+[Coverage and aggregation rules](docs/evaluation-protocol.md#reporting)
+
+#### CPU cost and parallelism
+
+Evaluation processes mixtures sequentially on CPU. Full runs add native
+utterance scoring, ONNX quality and speaker models, and full-channel Whisper
+transcription. Whisper alone needs a 1.62 GB model on disk plus inference memory
+and transcribes each available reference/output channel pair. Use `core` or an
+individual metric to keep development runs small. After installing the runtimes
+and provisioning the assets below, evaluation can run offline.
+
+Set OpenMP and MKL thread limits before launching the CLI.
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 rtss.eval --input_dir eval_inputs --metrics core
+```
+
+RTSS leaves thread counts to the backends. Silero VAD 6.2.1 calls `torch.set_num_threads(1)` on import
+and sets the process-wide PyTorch intra-op count to one even with those variables
+set. DNSMOS and WeSpeaker use ONNX Runtime session defaults. Whisper uses its
+own thread defaults, up to four threads in pywhispercpp 1.5.1. For parallel jobs,
+use scheduler or container CPU allocations and give each process a disjoint
+mixture selection.
+[PyTorch thread variables](https://docs.pytorch.org/docs/stable/threading_environment_variables.html) ·
+[Silero VAD 6.2.1](https://github.com/snakers4/silero-vad/blob/v6.2.1/src/silero_vad/model.py) ·
+[ONNX Runtime threading](https://onnxruntime.ai/docs/performance/tune-performance/threading.html) ·
+[pywhispercpp 1.5.1](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/model.py)
 
 #### PESQ setup
 
@@ -231,8 +271,7 @@ VAD activity. [TER protocol](docs/evaluation-protocol.md#token-error-rate) ·
 
 ### Usage Notes
 
-By default, `rtss.separate` and `rtss.eval` will skip any already processed files.
-To force re-processing, you can use the `--overwrite` flag with either command.
+Use `--overwrite` with either `rtss.separate` or `rtss.eval` to force reprocessing.
 
 You can also use the `--input_filter` flag to specify a subset of input files to process. 
 This can be useful when you only want to re-run inference or evaluation on specific files.

@@ -37,6 +37,15 @@ from .types import (
 
 PERCENTILE_METHOD = "linear"
 TOKEN_COUNT_FIELDS = ("substitutions", "deletions", "insertions", "reference_tokens")
+RECORDING_CSV_FIELDS = (
+    "mixture",
+    "separated",
+    "inference_hash",
+    "evaluation_id",
+    "status",
+    "error_path",
+    "error_reason",
+)
 
 
 def strict_json_dumps(value: object) -> str:
@@ -222,54 +231,61 @@ def result_path(mixture: Path, inference_hash: str, evaluation_id: str) -> Path:
 
 def _recording_row(result: RecordingResult) -> dict[str, object]:
     """Flatten recording means/counts for CSV; corpus reports still pool intervals."""
-    row = {
-        "mixture": result.sources.mixture.path,
-        "separated": result.sources.separated.path,
-        "inference_hash": result.inference_hash,
-        "evaluation_id": result.evaluation_id,
-        "status": result.status,
-        "error_path": result.error.path if result.error else None,
-        "error_reason": result.error.reason if result.error else None,
-    }
+    values = (
+        result.sources.mixture.path,
+        result.sources.separated.path,
+        result.inference_hash,
+        result.evaluation_id,
+        result.status,
+        result.error.path if result.error else None,
+        result.error.reason if result.error else None,
+    )
+    row: dict[str, object] = dict(zip(RECORDING_CSV_FIELDS, values, strict=True))
     for name in ("T", "R"):
-        channel = result.channels[name]
-        row[f"{name}_status"] = channel.status
-        row[f"{name}_reference_vad_error"] = channel.reference_vad_error
-        row[f"{name}_separated_vad_error"] = channel.separated_vad_error
-        row[f"{name}_reference_active_samples"] = channel.reference_active_samples
-        row[f"{name}_separated_missing_utterances"] = len(channel.separated_missing_utterances)
-        summary = _channel_summary([channel], [result.sample_count or 0])
-        for metric, measurements in summary["metrics"].items():
-            prefix = f"{name}_{metric}"
-            row[f"{prefix}_status"] = channel.metrics[metric].status
-            row[f"{prefix}_reason"] = channel.metrics[metric].reason
-            row[f"{prefix}_mean"] = measurements["distribution"]["mean"]
-            for key, value in measurements["coverage"].items():
-                if key != "reasons":
-                    row[f"{prefix}_{key}"] = value
-            for component in ("input_scores", "output_scores"):
-                if component in measurements:
-                    row[f"{prefix}_{component}_mean"] = measurements[component]["mean"]
-        row[f"{name}_activity_status"] = channel.activity.status
-        row[f"{name}_activity_reason"] = channel.activity.reason
-        for key, value in summary["activity"].items():
-            if not isinstance(value, dict):
-                row[f"{name}_activity_{key}"] = value
-        for key, value in summary["activity"]["coverage"].items():
-            if not key.endswith("recordings") and key != "scored_per_candidate":
-                row[f"{name}_activity_{key}"] = value
+        row.update(_channel_row(name, result.channels[name], result.sample_count or 0))
+    return row
 
-        outcome = channel.ter
-        counts = outcome.counts
-        row[f"{name}_ter_status"] = outcome.status
-        row[f"{name}_ter_reason"] = outcome.reason
-        row[f"{name}_ter_language"] = channel.reference_transcript.language if channel.reference_transcript else None
-        for key in (*TOKEN_COUNT_FIELDS, "token_type"):
-            row[f"{name}_ter_{key}"] = getattr(counts, key) if counts is not None else None
-        ratio = None
-        if counts is not None:
-            ratio = _ratio(counts.substitutions + counts.deletions + counts.insertions, counts.reference_tokens)
-        row[f"{name}_ter_ter"] = ratio
+
+def _channel_row(name: str, channel: ChannelResult, sample_count: int) -> dict[str, object]:
+    """Flatten channel measurements with the same columns for every status."""
+    row = {}
+    row[f"{name}_status"] = channel.status
+    row[f"{name}_reference_vad_error"] = channel.reference_vad_error
+    row[f"{name}_separated_vad_error"] = channel.separated_vad_error
+    row[f"{name}_reference_active_samples"] = channel.reference_active_samples
+    row[f"{name}_separated_missing_utterances"] = len(channel.separated_missing_utterances)
+    summary = _channel_summary([channel], [sample_count])
+    for metric, measurements in summary["metrics"].items():
+        prefix = f"{name}_{metric}"
+        row[f"{prefix}_status"] = channel.metrics[metric].status
+        row[f"{prefix}_reason"] = channel.metrics[metric].reason
+        row[f"{prefix}_mean"] = measurements["distribution"]["mean"]
+        for key, value in measurements["coverage"].items():
+            if key != "reasons":
+                row[f"{prefix}_{key}"] = value
+        for component in ("input_scores", "output_scores"):
+            if component in measurements:
+                row[f"{prefix}_{component}_mean"] = measurements[component]["mean"]
+    row[f"{name}_activity_status"] = channel.activity.status
+    row[f"{name}_activity_reason"] = channel.activity.reason
+    for key, value in summary["activity"].items():
+        if not isinstance(value, dict):
+            row[f"{name}_activity_{key}"] = value
+    for key, value in summary["activity"]["coverage"].items():
+        if not key.endswith("recordings") and key != "scored_per_candidate":
+            row[f"{name}_activity_{key}"] = value
+
+    outcome = channel.ter
+    counts = outcome.counts
+    row[f"{name}_ter_status"] = outcome.status
+    row[f"{name}_ter_reason"] = outcome.reason
+    row[f"{name}_ter_language"] = channel.reference_transcript.language if channel.reference_transcript else None
+    for key in (*TOKEN_COUNT_FIELDS, "token_type"):
+        row[f"{name}_ter_{key}"] = getattr(counts, key) if counts is not None else None
+    ratio = None
+    if counts is not None:
+        ratio = _ratio(counts.substitutions + counts.deletions + counts.insertions, counts.reference_tokens)
+    row[f"{name}_ter_ter"] = ratio
     return row
 
 
@@ -296,7 +312,11 @@ def write_reports(
     payload = strict_json_dumps(summary)
     (input_dir / f"summary_{suffix}.json").write_text(payload, encoding="utf-8")
     rows = [_recording_row(result) for result in results]
-    fieldnames = list(rows[0]) if rows else ["mixture", "separated", "inference_hash", "evaluation_id", "status"]
+    if rows:
+        fieldnames = tuple(rows[0])
+    else:
+        empty_channel = ChannelResult()
+        fieldnames = (*RECORDING_CSV_FIELDS, *_channel_row("T", empty_channel, 0), *_channel_row("R", empty_channel, 0))
     with (input_dir / f"metrics_{suffix}.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader()

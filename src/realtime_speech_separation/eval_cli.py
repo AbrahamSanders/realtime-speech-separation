@@ -60,10 +60,32 @@ def get_inference_hash(input_file: str, separated_file: str) -> str:
 
 def run_eval(args: argparse.Namespace) -> bool:
     """Evaluate selected triples and reports; return whether any input/backend failed."""
-    if not Path(args.input_dir).is_dir():
+    input_dir = Path(args.input_dir)
+    if not input_dir.is_dir():
         raise EvaluationUnavailableError(f"Input directory does not exist or is not a directory: {args.input_dir}")
+    input_files = get_input_files(args.input_dir, args.input_filter)
+    if not input_files:
+        logger.warning("No mixture audio files matched the selection in %s", input_dir)
+        return False
+    mixture_stems = [Path(path).with_suffix("") for path in input_files]
+    if len(mixture_stems) != len(set(mixture_stems)):
+        raise EvaluationUnavailableError("Multiple mixture audio files share a stem in the same directory")
+
+    # Discover work before loading backends or downloading any requested models.
+    jobs = []
+    for input_file in input_files:
+        separated_files = get_separated_files(input_file)
+        if separated_files:
+            separations = [(Path(path), get_inference_hash(input_file, path)) for path in separated_files]
+            jobs.append((Path(input_file), Path(get_reference_file(input_file)), separations))
+    unpaired = len(input_files) - len(jobs)
+    if unpaired:
+        logger.warning("No separated audio found beside %d of %d selected mixture(s)", unpaired, len(input_files))
+    if not jobs:
+        return False
+
     pipeline = create_pipeline(
-        Path(args.input_dir),
+        input_dir,
         args.metrics,
         speaker_model_path=args.speaker_model_path,
         asr_model_path=args.asr_model_path,
@@ -72,27 +94,18 @@ def run_eval(args: argparse.Namespace) -> bool:
     metrics = pipeline.configuration.metrics
     if pipeline.configuration.parameters["protocol_scope"] == "partial":
         logger.warning("Running a partial protocol evaluation with metrics: %s", ", ".join(metrics))
-    input_files = get_input_files(args.input_dir, args.input_filter)
-    mixture_stems = [Path(path).with_suffix("") for path in input_files]
-    if len(mixture_stems) != len(set(mixture_stems)):
-        raise EvaluationUnavailableError("Multiple mixture audio files share a stem in the same directory")
+
     results, cached_paths = [], set()
-    for input_file in tqdm(input_files, desc="Processing input files"):
-        separated_files = get_separated_files(input_file)
-        separations = [(Path(path), get_inference_hash(input_file, path)) for path in separated_files]
-        reference_file = get_reference_file(input_file)
-        records, cached = pipeline.evaluate_mixture(
-            Path(input_file), Path(reference_file), separations, overwrite=args.overwrite
-        )
+    for mixture, reference, separations in tqdm(jobs, desc="Processing mixtures"):
+        records, cached = pipeline.evaluate_mixture(mixture, reference, separations, overwrite=args.overwrite)
         results.extend(records)
         cached_paths.update(cached)
-    if not results:
-        logger.warning("No mixture/separation pairs matched the selected inputs")
+
     selected_mixtures = [os.path.relpath(path, args.input_dir) for path in input_files]
     for (inference_hash, _), records in group_results(results).items():
         paths = {record.sources.separated.path for record in records}
         write_reports(
-            Path(args.input_dir),
+            input_dir,
             records,
             configuration=pipeline.configuration,
             inference_hash=inference_hash,
@@ -100,6 +113,20 @@ def run_eval(args: argparse.Namespace) -> bool:
             selected_mixtures=selected_mixtures,
             cached_result_paths=cached_paths & paths,
         )
+        if all(record.status == "invalid" for record in records):
+            logger.error("No valid audio triples for inference hash %s (%d invalid)", inference_hash, len(records))
+            continue
+        enabled = [
+            metric
+            for record in records
+            for channel in record.channels.values()
+            for metric in channel.metrics.values()
+            if metric.status == "enabled"
+        ]
+        if enabled and not any(
+            interval.status != "ineligible" for metric in enabled for interval in metric.interval_results
+        ):
+            logger.warning("No eligible intervals for inference hash %s; see report coverage", inference_hash)
     failed = any(has_failures(result) for result in results)
     if failed:
         logger.error("Evaluation contains invalid inputs or backend failures; see result JSONs and coverage")

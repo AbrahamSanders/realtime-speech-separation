@@ -9,6 +9,8 @@ rtss.separate \
     --delay_secs=0.8 \
     --seed=42
 
+# Provision the full-protocol evaluation runtimes and models per README.md.
 rtss.eval \
     --input_dir=output/eval/dataset_magicodec_131k_60s_dev_metadata \
+    --metrics all \
     --overwrite
