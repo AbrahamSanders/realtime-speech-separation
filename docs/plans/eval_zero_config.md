@@ -1,6 +1,6 @@
 # Zero-configuration evaluation CLI implementation plan
 
-Stage 1 is implemented. Stages 2–5 are planned.
+Stages 1 and 2 are implemented. Stages 3–5 are planned.
 
 ## Objective and scope
 
@@ -119,6 +119,54 @@ Keep the mocked adapter tests offline. In an opt-in test, compare scores with
 the current Google binding on the same eligible audio pairs and settings.
 Include identical and degraded audio, confirm the model digest, and record the
 observed score differences. Run speequal scoring with networking disabled.
+
+**Implementation notes**
+
+- The adapter uses speequal's native `VisqolApi` and initializes the bundled
+  lattice model once per evaluation. It keeps the 16 kHz speech mode, search
+  radius of 60, reference speech activity threshold, nine-second span limit,
+  half-second edge padding, and existing interval outcomes. The direct API
+  lets the adapter preload the model during preflight and reuse it across
+  utterances.
+- The evaluation ID and JSON reports include the speequal and Protobuf
+  versions, the SHA-256 digests of the native extension and lattice model, and
+  speequal's `UPSTREAM_COMMIT` when available. Wheel `3.3.3.post1` exposes
+  `38d0b0163e441047d4429bf07ad09e5b9031d02c`. The bundled and legacy lattice
+  files both have SHA-256
+  `4bd031d6c95594ae2cd1d471aa6611bff26b3bbf816528431ff1741bcd798dc6`.
+- Until Stage 3 provides the managed install, the README gives the separate
+  wheel install command. The plain `.[eval]` extra is still suitable for metric
+  selections that omit ViSQOL. Validation covered Linux x86-64, CPython 3.12,
+  and glibc 2.39. [Wheel metadata](https://pypi.org/project/speequal/3.3.3.post1/#files)
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and pytest passed in the `audio`
+environment on Python 3.12.13 (269 passed, eight skipped). The opt-in native
+boundary test passed with speequal `3.3.3.post1` and Protobuf `7.34.1`. The
+opt-in parity test used Protobuf `5.29.6` for both bindings and ran the legacy
+Google binding in a separate process. Both tests ran with socket creation and
+connection syscalls denied. A ViSQOL-only CLI run on a temporary audio triple
+also scored with networking disabled. Its recording JSON and pooled summary
+contained the expected provenance, and its recording CSV contained the score.
+
+The parity test resampled and repeated speequal's packaged `CA01_01.wav`
+speech clip, then added fixed-seed white noise for the degraded estimate.
+Both bindings received the same 16 kHz speech pairs with the protocol padding
+and lattice settings. The test allows an absolute difference of `1e-6` MOS-LQO.
+
+| Pair | Google ViSQOL 3.3.3 | speequal 3.3.3.post1 | Absolute difference |
+| --- | ---: | ---: | ---: |
+| Identical | 4.446623802185059 | 4.446623802185059 | 0 |
+| Degraded | 1.15140962600708 | 1.15140962600708 | 0 |
+
+With the legacy Google binding, a compatible Protobuf release, and the
+speequal wheel importable, run the native checks in a network-disabled session.
+[Legacy build provenance](eval_cli.md#stage-6--add-visqol)
+
+```bash
+RTSS_TEST_VISQOL=1 RTSS_TEST_VISQOL_PARITY=1 python -m pytest -s -m metric_backend -k visqol
+```
 
 ### Stage 3 — Provision the PESQ build toolchain on install
 

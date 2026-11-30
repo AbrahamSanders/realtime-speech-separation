@@ -267,7 +267,7 @@ class Pesq:
 
 
 class Visqol:
-    """Official ViSQOL speech-mode MOS-LQO for aligned mono float32 slices.
+    """ViSQOL speech-mode MOS-LQO through speequal for aligned mono float32 slices.
 
     The pipeline requires three seconds of detected reference speech. Eligible
     inputs use up to nine seconds of the utterance and half a second of silence
@@ -279,20 +279,21 @@ class Visqol:
     def __init__(self) -> None:
         """Load the installed CPU binding and its bundled speech model once."""
         try:
-            from visqol import visqol_lib_py
-            from visqol.pb2 import visqol_config_pb2
+            from speequal import visqol
+            from speequal.visqol import visqol_lib_py
+            from speequal.visqol.pb2 import visqol_config_pb2
 
             # Register the result protobuf and retrieve the status type installed by the extension.
-            import_module("visqol.pb2.similarity_result_pb2")
+            import_module("speequal.visqol.pb2.similarity_result_pb2")
             self._status_error = import_module("pybind11_abseil.status").StatusNotOk
-        except (ImportError, TypeError, RuntimeError) as exc:
-            raise RuntimeError(f"Install the official ViSQOL Python API. See the README's ViSQOL setup. {exc}") from exc
+        except (ImportError, OSError, TypeError, RuntimeError) as exc:
+            raise RuntimeError(f"Install the speequal wheel for ViSQOL. See the README's ViSQOL setup. {exc}") from exc
 
         extension = Path(visqol_lib_py.__file__)
         model_name = Path(visqol_lib_py.DefaultSpeechModelFile()).name
         model_path = extension.parent / "model" / model_name
         self.model_digest = content_digest(model_path)
-        self.versions = {name: version(name) for name in ("visqol", "protobuf")}
+        self.versions = {name: version(name) for name in ("speequal", "protobuf")}
         self.parameters = {
             "sample_rate": EVALUATION_SAMPLE_RATE,
             "mode": "speech",
@@ -304,6 +305,11 @@ class Visqol:
             "dtype": "float64",
             "extension_sha256": content_digest(extension),
         }
+        upstream_revision = getattr(visqol, "UPSTREAM_COMMIT", None)
+        if upstream_revision is not None:
+            self.parameters["upstream_revision"] = upstream_revision
+
+        # Configure the bundled model once for reuse across all utterances.
         config = visqol_config_pb2.VisqolConfig()
         config.audio.sample_rate = self.parameters["sample_rate"]
         config.options.use_speech_scoring = self.parameters["mode"] == "speech"
@@ -317,7 +323,7 @@ class Visqol:
             raise RuntimeError(f"ViSQOL could not initialize its speech model: {exc}") from exc
         except TypeError as exc:
             raise RuntimeError(
-                "ViSQOL could not read its configuration. See the README for compatible protobuf versions."
+                f"ViSQOL could not read its configuration with the installed speequal and Protobuf versions: {exc}"
             ) from exc
 
     def __call__(self, reference: NDArray[np.float32], estimate: NDArray[np.float32]) -> MetricScore:

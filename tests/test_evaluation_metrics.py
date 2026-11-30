@@ -1,12 +1,15 @@
 """Metric adapter contracts with fake runtimes and opt-in native smoke tests."""
 
+import json
 import os
 import shutil
+import subprocess
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.client import IncompleteRead
+from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 from threading import Barrier
@@ -208,7 +211,7 @@ def test_pesq_nonfinite_scores_and_unexpected_errors(fake_pesq: SimpleNamespace)
 
 @pytest.fixture
 def fake_visqol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_runtime: None) -> SimpleNamespace:
-    """Stand in for the official binding, generated protobufs, and local assets."""
+    """Stand in for speequal's native binding, generated protobufs, and local assets."""
 
     class StatusNotOk(Exception):
         """Match the native binding's Abseil status exception."""
@@ -223,16 +226,23 @@ def fake_visqol(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_runtime: N
     native = SimpleNamespace(
         __file__=str(extension), DefaultSpeechModelFile=lambda: "/model/speech.tflite", VisqolApi=Mock(return_value=api)
     )
+    visqol = SimpleNamespace(visqol_lib_py=native)
     protobuf = SimpleNamespace(VisqolConfig=Mock(return_value=config))
-    monkeypatch.setitem(sys.modules, "visqol", SimpleNamespace(visqol_lib_py=native))
-    monkeypatch.setitem(sys.modules, "visqol.pb2", SimpleNamespace(visqol_config_pb2=protobuf))
-    monkeypatch.setitem(sys.modules, "visqol.pb2.similarity_result_pb2", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "speequal", SimpleNamespace(visqol=visqol))
+    monkeypatch.setitem(sys.modules, "speequal.visqol", visqol)
+    monkeypatch.setitem(sys.modules, "speequal.visqol.pb2", SimpleNamespace(visqol_config_pb2=protobuf))
+    monkeypatch.setitem(sys.modules, "speequal.visqol.pb2.similarity_result_pb2", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "pybind11_abseil.status", SimpleNamespace(StatusNotOk=StatusNotOk))
-    return SimpleNamespace(api=api, config=config, model_path=model_path, extension=extension, status_error=StatusNotOk)
+    return SimpleNamespace(
+        api=api, config=config, model_path=model_path, extension=extension, status_error=StatusNotOk, visqol=visqol
+    )
 
 
-def test_visqol_speech_configuration(fake_visqol: SimpleNamespace) -> None:
+@pytest.mark.parametrize("revision", ["test-revision", None])
+def test_visqol_speech_configuration(fake_visqol: SimpleNamespace, revision: str | None) -> None:
     """Use the packaged lattice model and record the entire input policy."""
+    if revision is not None:
+        fake_visqol.visqol.UPSTREAM_COMMIT = revision
     adapter = metrics.Visqol()
     config = fake_visqol.config
     fake_visqol.api.Create.assert_called_once_with(config)
@@ -242,7 +252,11 @@ def test_visqol_speech_configuration(fake_visqol: SimpleNamespace) -> None:
     assert config.options.svr_model_path == str(fake_visqol.model_path)
     assert adapter.model_digest == sha256(fake_visqol.model_path.read_bytes()).hexdigest()
     assert adapter.parameters["extension_sha256"] == sha256(fake_visqol.extension.read_bytes()).hexdigest()
-    assert adapter.versions == {"visqol": "test", "protobuf": "test"}
+    assert adapter.versions == {"speequal": "test", "protobuf": "test"}
+    if revision is None:
+        assert "upstream_revision" not in adapter.parameters
+    else:
+        assert adapter.parameters["upstream_revision"] == revision
     assert adapter.parameters["min_active_samples"] == 48000
     assert adapter.parameters["max_span_samples"] == 144000
     assert adapter.parameters["edge_padding_samples"] == 8000
@@ -273,7 +287,7 @@ def test_visqol_native_failures_and_nonfinite_scores(fake_visqol: SimpleNamespac
     with pytest.raises(RuntimeError, match="ViSQOL could not initialize.*invalid model"):
         metrics.Visqol()
     fake_visqol.api.Create.side_effect = TypeError("incompatible function arguments")
-    with pytest.raises(RuntimeError, match="compatible protobuf versions"):
+    with pytest.raises(RuntimeError, match="installed speequal and Protobuf versions"):
         metrics.Visqol()
     fake_visqol.api.Create.side_effect = None
     adapter = metrics.Visqol()
@@ -562,6 +576,67 @@ def test_real_visqol_speech_minimum_and_mos_lqo() -> None:
         score = adapter(samples, samples)
         assert score.status == "scored"
         assert 4.0 <= score.value <= 5.0
+
+
+@pytest.mark.metric_backend
+@pytest.mark.skipif(os.environ.get("RTSS_TEST_VISQOL_PARITY") != "1", reason="opt-in comparison with Google ViSQOL")
+def test_real_visqol_matches_google_binding(tmp_path: Path) -> None:
+    """Compare both bindings on the same clean and degraded 16 kHz speech."""
+    import librosa
+
+    adapter = metrics.Visqol()
+    speech = files("speequal.visqol").joinpath("testdata", "clean_speech", "CA01_01.wav")
+    with speech.open("rb") as stream:
+        clip, _ = librosa.load(stream, sr=16000, mono=True, dtype=np.float32)
+    # Repeat the packaged 2.74-second clip to exercise the eligible protocol span.
+    reference = np.tile(clip, 3)
+    assert reference.size >= 48000
+    rng = np.random.default_rng(42)
+    noise = rng.normal(scale=0.025, size=reference.size).astype(np.float32)
+    degraded = np.clip(reference + noise, -1, 1)
+    inputs = tmp_path / "inputs.npz"
+    np.savez(inputs, reference=reference, degraded=degraded)
+
+    # Keep the legacy extension in its own process to avoid duplicate native and protobuf registrations.
+    google_script = """\
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+from visqol import visqol_lib_py
+from visqol.pb2 import similarity_result_pb2, visqol_config_pb2
+
+extension = Path(visqol_lib_py.__file__)
+model_name = Path(visqol_lib_py.DefaultSpeechModelFile()).name
+model = extension.parent / "model" / model_name
+config = visqol_config_pb2.VisqolConfig()
+config.audio.sample_rate = 16000
+config.options.use_speech_scoring = config.options.use_lattice_model = True
+config.options.svr_model_path = str(model)
+config.options.search_window_radius = 60
+api = visqol_lib_py.VisqolApi()
+api.Create(config)
+with np.load(sys.argv[1]) as inputs:
+    reference = np.pad(inputs["reference"][:144000].astype(np.float64), 8000)
+    degraded = np.pad(inputs["degraded"][:144000].astype(np.float64), 8000)
+scores = [api.Measure(reference, estimate).moslqo for estimate in (reference, degraded)]
+print(json.dumps({"model_digest": hashlib.sha256(model.read_bytes()).hexdigest(), "scores": scores}))
+"""
+    google_run = subprocess.run(
+        [sys.executable, "-c", google_script, str(inputs)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert google_run.returncode == 0, google_run.stderr
+    google = json.loads(google_run.stdout)
+    expected_digest = "4bd031d6c95594ae2cd1d471aa6611bff26b3bbf816528431ff1741bcd798dc6"
+    assert adapter.model_digest == google["model_digest"] == expected_digest
+    outcomes = [adapter(reference, estimate) for estimate in (reference, degraded)]
+    assert all(outcome.status == "scored" for outcome in outcomes)
+    scores = [outcome.value for outcome in outcomes]
+    print(f"ViSQOL MOS-LQO (identical, degraded): speequal={scores}, Google={google['scores']}")
+    assert scores == pytest.approx(google["scores"], abs=1e-6, rel=0)
+    assert scores[0] > scores[1]
 
 
 @pytest.mark.metric_backend
