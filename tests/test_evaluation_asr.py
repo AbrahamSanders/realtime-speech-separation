@@ -16,20 +16,20 @@ from realtime_speech_separation.evaluation.types import TokenCounts, Transcript
 
 @pytest.fixture
 def whisper_runtime(tmp_path, monkeypatch):
-    """Inject fake optional modules and an asset with a matching checksum."""
-    path = tmp_path / asr.MODEL_FILENAME
+    """Inject a fake binding with a resolved model file."""
+    path = tmp_path / "resolved-model.bin"
     path.write_bytes(b"test-model")
-    monkeypatch.setattr(asr, "MODEL_SHA256", hashlib.sha256(b"test-model").hexdigest())
     monkeypatch.setattr(asr, "version", lambda name: f"test-{name}")
     monkeypatch.setattr(metrics, "version", lambda name: f"test-{name}")
-    state = SimpleNamespace(path=path, detections=[], decodes=[], edits=[], downloads=[], probability=0.8)
+    state = SimpleNamespace(path=path, detections=[], decodes=[], edits=[], probability=0.8)
 
     class Model:
         """Simulate the binding's persistent decode parameters and stripped segments."""
 
         def __init__(self, model, **options):
-            """Record the model path and CPU settings."""
+            """Record the requested name and CPU settings, then expose the resolved path."""
             state.loaded = (model, options)
+            self.model_path = str(state.path)
             self.settings = {}
 
         @staticmethod
@@ -63,17 +63,12 @@ def whisper_runtime(tmp_path, monkeypatch):
         state.edits.append(("character", reference, separated))
         return SimpleNamespace(hits=7, substitutions=0, deletions=0, insertions=0)
 
-    def download_model(name, download_dir):
-        """Simulate the binding's named download in the provided directory."""
-        state.downloads.append(name)
-        downloaded = Path(download_dir) / asr.MODEL_FILENAME
-        downloaded.write_bytes(state.path.read_bytes())
-        return str(downloaded)
-
-    state.cache_dir = tmp_path / "cache"
     monkeypatch.setitem(sys.modules, "pywhispercpp.model", SimpleNamespace(Model=Model))
-    monkeypatch.setitem(sys.modules, "pywhispercpp.constants", SimpleNamespace(MODELS_DIR=state.cache_dir))
-    monkeypatch.setitem(sys.modules, "pywhispercpp.utils", SimpleNamespace(download_model=download_model))
+    monkeypatch.setitem(
+        sys.modules,
+        "pywhispercpp.constants",
+        SimpleNamespace(AVAILABLE_MODELS=[asr.DEFAULT_ASR_MODEL_NAME, "base.en", "base.en-q5_1"]),
+    )
     monkeypatch.setitem(
         sys.modules, "jiwer", SimpleNamespace(process_words=process_words, process_characters=process_characters)
     )
@@ -83,10 +78,10 @@ def whisper_runtime(tmp_path, monkeypatch):
 def test_adapter_uses_full_contiguous_channels_and_resets_decode_settings(whisper_runtime):
     """Use only reference detections, reapply decode settings, and keep raw segment text."""
     state = whisper_runtime
-    adapter = asr.WhisperAsr(state.path, None)
+    adapter = asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, None)
     score = metrics.Ter()
     assert state.loaded == (
-        str(state.path),
+        asr.DEFAULT_ASR_MODEL_NAME,
         {"params_sampling_strategy": 0, "context_params": {"use_gpu": False, "flash_attn": False}},
     )
     channels = np.arange(32000, dtype=np.float64).reshape(-1, 2)
@@ -111,7 +106,7 @@ def test_override_and_invalid_detection(whisper_runtime):
     """Validate overrides before decoding and reject a silent native detection failure."""
     state = whisper_runtime
     waveform = np.zeros(16000, dtype=np.float32)
-    adapter = asr.WhisperAsr(state.path, " JA ")
+    adapter = asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, " JA ")
     reference = adapter.transcribe_reference(waveform)
     separated = adapter.transcribe_separated(waveform, reference.language)
     assert separated.language == "ja"
@@ -121,32 +116,34 @@ def test_override_and_invalid_detection(whisper_runtime):
     assert state.edits == [("character", "one two", "one two")]
     assert not state.detections
     with pytest.raises(RuntimeError, match="Unsupported --asr_language"):
-        asr.WhisperAsr(state.path, "invalid")
+        asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, "invalid")
     state.probability = 0.0
     with pytest.raises(asr.AsrBackendError, match="language_detection_error"):
-        asr.WhisperAsr(state.path, None).transcribe_reference(waveform)
+        asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, None).transcribe_reference(waveform)
 
 
-def test_named_download_validates_and_reuses_native_cache(whisper_runtime):
-    """Publish only a complete artifact and reuse it without another download."""
+def test_fingerprints_the_file_resolved_by_the_binding(whisper_runtime):
+    """Hash current bytes at the binding's path even when the requested name stays the same."""
     state = whisper_runtime
-    cache_path = state.cache_dir / asr.MODEL_FILENAME
-    asr.WhisperAsr(None, None)
-    assert cache_path.read_bytes() == b"test-model"
-    assert state.loaded[0] == str(cache_path)
-    asr.WhisperAsr(None, None)
-    assert state.downloads == [asr.MODEL_NAME]
+    for payload in (b"test-model", b"updated-model"):
+        state.path.write_bytes(payload)
+        adapter = asr.WhisperAsr("base.en", None)
+        assert state.loaded[0] == adapter.parameters["model"] == "base.en"
+        assert adapter.model_filename == state.path.name
+        assert adapter.model_digest == hashlib.sha256(payload).hexdigest()
 
-    cache_path.write_bytes(b"partial")
-    asr.WhisperAsr(None, None)
-    assert cache_path.read_bytes() == b"test-model"
-    assert state.downloads == [asr.MODEL_NAME] * 2
 
-    cache_path.unlink()
-    state.path.write_bytes(b"corrupt download")
-    with pytest.raises(RuntimeError, match="Unexpected Whisper model checksum"):
-        asr.WhisperAsr(None, None)
-    assert not list(state.cache_dir.iterdir())
+@pytest.mark.parametrize("name", ["base.en", "base.en-q5_1"])
+def test_english_only_models_use_english_without_detection(whisper_runtime, name):
+    """Use English for .en model variants and reject conflicting language overrides."""
+    adapter = asr.WhisperAsr(name, None)
+    waveform = np.ones(16000, dtype=np.float32)
+    reference = adapter.transcribe_reference(waveform)
+    assert reference.language == "en"
+    assert adapter.parameters["language_policy"] == "english_only"
+    assert not whisper_runtime.detections
+    with pytest.raises(RuntimeError, match="requires --asr_language en"):
+        asr.WhisperAsr(name, "fr")
 
 
 def test_transcript_normalization():
@@ -178,12 +175,15 @@ def test_jiwer_counts_known_pairs():
 
 @pytest.mark.metric_backend
 @pytest.mark.skipif(os.environ.get("RTSS_TEST_ASR") != "1", reason="requires local large-v3-turbo and JFK audio")
-def test_native_large_v3_turbo():
+def test_native_large_v3_turbo(monkeypatch):
     """Verify the released binding's CPU language detection and repeatable speech decode."""
+    from pywhispercpp import utils
+
     assets = Path(os.environ["RTSS_ASR_TEST_ASSETS"])
+    monkeypatch.setattr(utils, "MODELS_DIR", assets)
     waveform, rate = sf.read(assets / "jfk.wav", dtype="float32")
     assert rate == 16000
-    adapter = asr.WhisperAsr(assets / asr.MODEL_FILENAME, None)
+    adapter = asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, None)
     reference = adapter.transcribe_reference(waveform)
     assert reference.language == "en"
     assert "what your country can do for you" in reference.normalized

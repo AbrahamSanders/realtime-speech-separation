@@ -7,8 +7,7 @@ from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
-from .asr import MODEL_FILENAME as ASR_MODEL_FILENAME
-from .asr import AsrBackendError, WhisperAsr
+from .asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError, WhisperAsr
 from .audio import MIN_RECORDING_SECONDS, AudioTriple, load_audio_triple
 from .metrics import DnsmosP808, MetricScore, Pesq, SiSdr, SpeakerCosine, Stoi, Ter, Visqol, centered_zero_energy
 from .reporting import compatible_result, content_digest, evaluation_identity, result_path, write_result
@@ -87,7 +86,7 @@ def create_pipeline(
     metrics: Sequence[str],
     *,
     speaker_model_path: Path | None = None,
-    asr_model_path: Path | None = None,
+    asr_model_name: str = DEFAULT_ASR_MODEL_NAME,
     asr_language: str | None = None,
 ) -> "EvaluationPipeline":
     """Preflight selected adapters and their required model assets before processing."""
@@ -99,7 +98,7 @@ def create_pipeline(
     # Import and initialize only requested metric families, before any output writes.
     try:
         if "ter" in metrics:
-            asr_adapter = WhisperAsr(asr_model_path, asr_language)
+            asr_adapter = WhisperAsr(asr_model_name, asr_language)
             ter_adapter = Ter()
         if "speaker_cosine" in metrics:
             model_path = cached_speaker_model() if speaker_model_path is None else speaker_model_path.expanduser()
@@ -128,7 +127,7 @@ def create_pipeline(
     if speaker_extractor is not None:
         model_digests[MODEL_NAME] = speaker_extractor.model_digest
     if asr_adapter is not None:
-        model_digests[ASR_MODEL_FILENAME] = asr_adapter.model_digest
+        model_digests[asr_adapter.model_filename] = asr_adapter.model_digest
         parameters["asr"] = asr_adapter.parameters
     if ter_adapter is not None:
         versions.update(ter_adapter.versions)

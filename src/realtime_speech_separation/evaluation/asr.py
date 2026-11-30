@@ -1,6 +1,5 @@
 """Transcribe full evaluation channels with Whisper."""
 
-import tempfile
 import unicodedata
 from importlib.metadata import version
 from pathlib import Path
@@ -11,9 +10,7 @@ from numpy.typing import NDArray
 from .reporting import content_digest
 from .types import Transcript
 
-MODEL_NAME = "large-v3-turbo"
-MODEL_FILENAME = f"ggml-{MODEL_NAME}.bin"
-MODEL_SHA256 = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
+DEFAULT_ASR_MODEL_NAME = "large-v3-turbo"
 LANGUAGE_DETECTION_OFFSET_MS = 0
 MODEL_OPTIONS = {"params_sampling_strategy": 0, "context_params": {"use_gpu": False, "flash_attn": False}}
 DECODE_OPTIONS = {
@@ -44,70 +41,45 @@ def normalize_transcript(text: str) -> str:
     return " ".join(without_punctuation.split())
 
 
-def _verify_model(path: Path) -> None:
-    """Reject missing or unexpected model bytes before passing them to native code."""
-    if not path.is_file():
-        raise RuntimeError(f"Missing Whisper model at {path}. See README Whisper setup or --asr_model_path.")
-    if content_digest(path) != MODEL_SHA256:
-        raise RuntimeError(f"Unexpected Whisper model checksum at {path}. See README Whisper setup.")
-
-
-def _cached_model() -> Path:
-    """Use pywhispercpp's named downloader and publish verified bytes to its cache."""
-    from pywhispercpp.constants import MODELS_DIR
-    from pywhispercpp.utils import download_model
-
-    path = MODELS_DIR / MODEL_FILENAME
-    if path.is_file() and content_digest(path) == MODEL_SHA256:
-        return path.resolve()
-
-    # The binding writes directly to the download path. Stage downloads so the
-    # shared cache only exposes complete models, including on concurrent runs.
-    try:
-        MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=MODELS_DIR, prefix=".download-") as staging:
-            filename = download_model(MODEL_NAME, download_dir=staging)
-            downloaded = Path(filename)
-            _verify_model(downloaded)
-            downloaded.replace(path)
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise RuntimeError(
-            f"Cannot cache Whisper model at {path}: {exc}. Use --asr_model_path for a local copy."
-        ) from exc
-    return path.resolve()
-
-
 class WhisperAsr:
-    """Reuse one CPU large-v3-turbo model within a sequential evaluation run."""
+    """Reuse one CPU Whisper model within a sequential evaluation run."""
 
-    def __init__(self, model_path: Path | None, language: str | None) -> None:
-        """Resolve a verified F16 model and load the Whisper backend."""
-        if model_path is not None:
-            model_path = model_path.expanduser().resolve()
-            _verify_model(model_path)
-
+    def __init__(self, model_name: str, language: str | None) -> None:
+        """Load a named pywhispercpp model and fingerprint its resolved file."""
         try:
+            from pywhispercpp.constants import AVAILABLE_MODELS
             from pywhispercpp.model import Model
         except (ImportError, OSError) as exc:
             raise RuntimeError(f"Install the Whisper runtime with the eval extra: {exc}") from exc
 
+        if model_name not in AVAILABLE_MODELS:
+            raise RuntimeError(
+                f"Unsupported --asr_model_name {model_name!r}. Choose from {', '.join(AVAILABLE_MODELS)}."
+            )
+
         self._languages = frozenset(Model.available_languages())
-        self._language = language.strip().lower() if language is not None else None
-        if self._language is not None and self._language not in self._languages:
+        language_override = language.strip().lower() if language is not None else None
+        if language_override is not None and language_override not in self._languages:
             raise RuntimeError(f"Unsupported --asr_language code: {language!r}")
-        if model_path is None:
-            model_path = _cached_model()
-        self._model = Model(str(model_path), **MODEL_OPTIONS)
-        self.model_digest = MODEL_SHA256
+
+        # English-only model names keep the .en suffix before any quantization suffix.
+        english_only = model_name.partition("-")[0].endswith(".en")
+        if english_only and language_override not in (None, "en"):
+            raise RuntimeError(f"Whisper model {model_name!r} requires --asr_language en when a language is specified.")
+        self._language = "en" if english_only else language_override
+
+        self._model = Model(model_name, **MODEL_OPTIONS)
+        model_path = Path(self._model.model_path)
+        self.model_filename = model_path.name
+        self.model_digest = content_digest(model_path)
         self.backend_version = version("pywhispercpp")
         self.parameters = {
             "recognizer": "pywhispercpp.model.Model",
-            "model": MODEL_FILENAME,
-            "quantization": "f16",
+            "model": model_name,
             "model_options": MODEL_OPTIONS,
             "decode_options": DECODE_OPTIONS,
-            "language_policy": "reference_channel",
-            "language_override": self._language,
+            "language_policy": "english_only" if english_only else "reference_channel",
+            "language_override": language_override,
             "language_detection_offset_ms": LANGUAGE_DETECTION_OFFSET_MS,
             "normalizer": "nfc_lowercase_delete_unicode_punctuation_whitespace_v1",
             "unicode_version": unicodedata.unidata_version,

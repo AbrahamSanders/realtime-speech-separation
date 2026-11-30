@@ -1,6 +1,6 @@
 # Zero-configuration evaluation CLI implementation plan
 
-Stages 1–3 are implemented. Stages 4 and 5 are planned.
+Stages 1–4 are implemented. Stage 5 is planned.
 
 ## Objective and scope
 
@@ -21,8 +21,8 @@ instructions in the [README](../../README.md#evaluation-cli).
   bundled speech lattice model.
 - Let the environment manager provision the C toolchain before pip builds
   PESQ from its existing PyPI source distribution.
-- Resolve Whisper by the `large-v3-turbo` model name and record the SHA-256 of
-  the file actually used. Remove the fixed expected digest from model loading.
+- Select Whisper by model name, defaulting to `large-v3-turbo`, and record the
+  SHA-256 of the file the binding loads.
 - Keep `all` as the default and `core` available for evaluation without model
   downloads. Keep backend initialization behind metric selection and input
   discovery.
@@ -51,9 +51,9 @@ instructions in the [README](../../README.md#evaluation-cli).
   with one command. Plain pip installs assume the environment supplies the
   PESQ toolchain. [Conda environment files](https://docs.conda.io/projects/conda/en/stable/user-guide/tasks/manage-environments.html#creating-an-environment-file-manually)
 - Use SHA-256 for DNSMOS asset verification and for recording model provenance.
-  For Whisper, accept the named upstream model or an explicit local copy without
-  comparing it to a known digest. A different local file digest produces a
-  different evaluation ID through the existing configuration identity.
+  For Whisper, accept names supported by pywhispercpp and use the digest of its
+  resolved file for provenance. A different digest produces a different
+  evaluation ID through the existing configuration identity.
 
 ## Implementation stages
 
@@ -228,22 +228,33 @@ skipped).
 
 ### Stage 4 — Use the named Whisper model and report its actual digest
 
-- Keep `large-v3-turbo` as the pywhispercpp model name. Download from the
-  binding's upstream `main` URL on a cache miss. Keep temporary staging and
-  atomic publication so interrupted downloads leave the final cache path clear.
-- Reuse the cached model offline and keep `--asr_model_path` as an optional
-  local override. Pass the resolved file to the binding and report load errors
-  for unreadable or unusable models. Compute the selected file's actual SHA-256
-  during preflight and use it in both the reports and evaluation identity.
-  Treat F16 as the expected default download and describe overrides by the
-  provenance that can be established for the selected file.
+- Keep `large-v3-turbo` as the default and use `--asr_model_name` to select
+  another model supported by pywhispercpp. Pass the name to its `Model`
+  constructor so the binding handles downloads and cache reuse.
+- Compute the SHA-256 of the path returned by the binding after initialization.
+  Use the model name and file digest in the reports and evaluation identity.
 
 **Tests**
 
-Cover a cache-miss download with bytes that differ from the old digest, offline
-cache reuse, and an explicit model path. Check that changing the file changes
-the reported digest and evaluation ID. Confirm a failed download leaves no
-partial entry at the final cache path.
+Cover default and alternate model names, unknown names, and fingerprints of
+changed model bytes. Check that a changed digest produces a new evaluation ID.
+
+**Implementation notes**
+
+- The CLI assumes callers select a built-in model name. It validates names
+  against the binding's list and uses `Model.model_path` for the file to hash.
+  Pywhispercpp owns model initialization, downloads, and cache behavior.
+  [pywhispercpp model initialization](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/model.py#L153)
+- English-only variants such as `base.en` and `base.en-q5_1` use English for both
+  channels. An explicit language override for those models must be `en`.
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and the `audio` pytest suite passed
+(268 passed, eight skipped). The released pywhispercpp 1.5.1 CPU wheel passed
+the opt-in transcription test with the cached `large-v3-turbo` model. A cached
+`small.en` run transcribed English and reported the expected SHA-256 with HTTP
+requests blocked. Download behavior comes from the binding.
 
 ### Stage 5 — Verify and document the first-run workflow
 
@@ -258,7 +269,7 @@ partial entry at the final cache path.
 - Replace the README's manual DNSMOS and ViSQOL setup with a link to the
   managed install instructions, including automatic PESQ provisioning. Describe
   the verified support baseline, first-run disk and network needs, offline
-  cache reuse, and optional model path overrides. Keep the README's general
+  cache reuse, and optional model selection. Keep the README's general
   Python installation instructions environment-manager neutral.
 
 ## Validation during implementation

@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ import soundfile as sf
 
 from realtime_speech_separation.eval_cli import main
 from realtime_speech_separation.evaluation import pipeline
-from realtime_speech_separation.evaluation.asr import AsrBackendError
+from realtime_speech_separation.evaluation.asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError
 from realtime_speech_separation.evaluation.metrics import CHARACTER_TOKEN_LANGUAGES, MetricScore
 from realtime_speech_separation.evaluation.reporting import parse_result, result_path, selection_identity
 from realtime_speech_separation.evaluation.speaker import MODEL_NAME, WeSpeaker
@@ -465,16 +466,16 @@ def test_cli_checks_detected_activity_before_scoring(tmp_path, core_runtime, met
 
 
 @pytest.mark.parametrize("selection", [[], ["--metrics", "all"], ["--metrics", "ter"]])
-@pytest.mark.parametrize("corrupt", [False, True])
-def test_ter_model_errors_fail_before_processing(tmp_path, core_runtime, selection, corrupt, caplog) -> None:
-    """Reject invalid explicit model paths before processing requested ASR metrics."""
+def test_unknown_ter_model_fails_before_processing(tmp_path, core_runtime, selection, caplog, monkeypatch) -> None:
+    """Reject an unknown model name before processing requested ASR metrics."""
     write_triple(tmp_path)
-    model_path = tmp_path / "test.bin"
-    if corrupt:
-        model_path.write_bytes(b"corrupt model")
-    assert main(["--input_dir", str(tmp_path), "--asr_model_path", str(model_path), *selection]) == 1
+    monkeypatch.setitem(
+        sys.modules, "pywhispercpp.constants", SimpleNamespace(AVAILABLE_MODELS=[DEFAULT_ASR_MODEL_NAME])
+    )
+    monkeypatch.setitem(sys.modules, "pywhispercpp.model", SimpleNamespace(Model=object))
+    assert main(["--input_dir", str(tmp_path), "--asr_model_name", "unknown", *selection]) == 1
     assert not core_runtime.loads
-    assert ("Unexpected Whisper model checksum" if corrupt else "Missing Whisper model") in caplog.text
+    assert "Unsupported --asr_model_name 'unknown'" in caplog.text
     assert not list(tmp_path.glob("*.json"))
 
 
@@ -488,14 +489,15 @@ def asr_runtime(core_runtime, monkeypatch):
     class FakeWhisperAsr:
         """Make channel assignment, failures, and provenance visible to the CLI tests."""
 
-        def __init__(self, path, language):
-            """Capture the model path and language override passed to preflight."""
+        def __init__(self, name, language):
+            """Capture the model name and language override passed to preflight."""
             core_runtime.loads["asr"] += 1
-            state.path = path
+            state.model_name = name
             self.language = language
             self.backend_version = "test-whisper"
+            self.model_filename = f"ggml-{name}.bin"
             self.model_digest = state.model_digest
-            self.parameters = {"language_override": language}
+            self.parameters = {"model": name, "language_override": language}
 
         def transcribe_reference(self, waveform):
             """Transcribe a reference and resolve its language from the channel marker."""
@@ -556,6 +558,7 @@ def test_full_protocol_selection_reports_and_reuse(tmp_path, core_runtime, asr_r
     args = ["--input_dir", str(tmp_path), "--speaker_model_path", str(tmp_path / "speaker.onnx")]
 
     assert main(args) == 0
+    assert asr_runtime.model_name == DEFAULT_ASR_MODEL_NAME
     assert core_runtime.loads == dict.fromkeys(
         ("vad", "si_sdr", "stoi", "pesq", "visqol", "dnsmos_p808", "speaker", "asr"), 1
     )
@@ -659,10 +662,9 @@ def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
     core_runtime.vad_intervals = {1: (), 2: (Interval(100, 700), Interval(2000, 2800)), 3: (), 4: ()}
     speaker_model = tmp_path / "speaker.onnx"
     monkeypatch.setattr(pipeline, "cached_speaker_model", lambda: speaker_model)
-    model = tmp_path / "whisper.bin"
-    args = ["--input_dir", str(tmp_path), "--asr_model_path", str(model)]
+    args = ["--input_dir", str(tmp_path), "--asr_model_name", "base"]
     assert main(args) == 0
-    assert asr_runtime.path == model
+    assert asr_runtime.model_name == "base"
     assert core_runtime.loads["asr"] == 1
     assert Counter(asr_runtime.references) == {(1, 32001): 1, (2, 32001): 1, (1, 16000): 1}
     assert Counter(asr_runtime.separations) == {(3, 32001, "en"): 2, (4, 32001, "fr"): 2, (3, 16000, "en"): 1}
@@ -676,7 +678,8 @@ def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
         assert record.configuration.asr_backend_version == "test-whisper"
         assert record.configuration.metric_backend_versions["jiwer"] == "test-jiwer"
         assert record.configuration.parameters["ter"] == {"word_tokenization": "whitespace"}
-        assert record.configuration.parameters["asr"] == {"language_override": None}
+        assert record.configuration.parameters["asr"] == {"model": "base", "language_override": None}
+        assert record.configuration.model_digests["ggml-base.bin"] == asr_runtime.model_digest
         assert record.channels["R"].reference_transcript.language == "fr"
         assert record.channels["R"].reference_active_samples == 1400
         assert record.channels["T"].reference_active_samples == 0

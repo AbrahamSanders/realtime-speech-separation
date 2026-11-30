@@ -229,9 +229,10 @@ for model provenance and validation.
 
 Select `--metrics ter` to measure agreement between the Whisper transcripts
 of the reference and separated audio. The `eval` extra includes pywhispercpp and
-JiWER. On the first TER run, pywhispercpp downloads the 1.62 GB Whisper
-large-v3-turbo F16 model. Evaluation verifies the file and reuses it from the
-pywhispercpp cache on later runs, including offline. TER runs on CPU.
+JiWER. TER runs on CPU and defaults to Whisper `large-v3-turbo` (about 1.62 GB).
+Pywhispercpp downloads the chosen model on a cache miss and reuses it offline.
+The recording and summary JSONs include the model's SHA-256, which also goes
+into the evaluation ID.
 
 ```bash
 rtss.eval \
@@ -239,15 +240,15 @@ rtss.eval \
     --metrics ter
 ```
 
-Use `--asr_model_path` to point to a verified copy outside the cache. By default,
-Whisper detects the language from each reference channel and uses it for the
-paired separated channel. To apply a single language to both channels, use
-`--asr_language` with a Whisper language code such as `en`. TER uses word tokens
-for languages such as English and character tokens for languages such as
-Mandarin and Japanese. Summaries report language-specific and overall TER
-separately for T and R. Overall TER weights each language by its raw reference
+Use `--asr_model_name base.en` to choose another named pywhispercpp model.
+English-only models such as `base.en` use English automatically. Multilingual
+models detect the language from each reference channel and use it for the
+paired separated channel. Use `--asr_language en` to select English explicitly.
+TER uses word tokens for languages such as English and character tokens for
+languages such as Mandarin and Japanese. Summaries report language-specific and
+overall TER separately for T and R. Overall TER weights each language by its raw reference
 VAD activity. [TER protocol](docs/evaluation-protocol.md#token-error-rate) ·
-[Stage 9 implementation notes](docs/plans/eval_cli.md#stage-9--add-transcription-and-ter)
+[Whisper implementation notes](docs/plans/eval_zero_config.md#stage-4--use-the-named-whisper-model-and-report-its-actual-digest)
 
 ### Usage Notes
 

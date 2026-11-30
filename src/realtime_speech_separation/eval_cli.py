@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
+from .evaluation.asr import DEFAULT_ASR_MODEL_NAME
 from .evaluation.audio import EVALUATION_SAMPLE_RATE
 from .evaluation.pipeline import EvaluationUnavailableError, create_pipeline
 from .evaluation.reporting import group_results, has_failures, write_reports
@@ -88,7 +89,7 @@ def run_eval(args: argparse.Namespace) -> bool:
         input_dir,
         args.metrics,
         speaker_model_path=args.speaker_model_path,
-        asr_model_path=args.asr_model_path,
+        asr_model_name=args.asr_model_name,
         asr_language=args.asr_language,
     )
     metrics = pipeline.configuration.metrics
@@ -171,9 +172,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional local WeSpeaker ONNX model path. By default, download and cache the VoxBlink2 model.",
     )
     input_group.add_argument(
-        "--asr_model_path",
-        type=Path,
-        help="Local Whisper large-v3-turbo F16 model for TER. Defaults to the pywhispercpp download cache.",
+        "--asr_model_name",
+        default=DEFAULT_ASR_MODEL_NAME,
+        help="Named pywhispercpp model for TER, such as base.en (default: %(default)s).",
     )
     input_group.add_argument(
         "--asr_language",

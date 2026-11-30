@@ -83,15 +83,16 @@ boundaries. Padding does not increase the original active duration.
 
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp), through the in-process
 [pywhispercpp binding](https://github.com/absadiki/pywhispercpp), is used to transcribe
-the full T and R channels of the reference and separated recordings using the
-whisper-large-v3-turbo model. Feed the full 16 kHz channel waveforms without
+the full T and R channels of the reference and separated recordings. The default
+model is Whisper `large-v3-turbo`. Feed the full 16 kHz channel waveforms without
 utterance segmentation or evaluation-VAD masking, and do not carry transcription
 context between independent channels or recordings.
 
-Use transcription, not translation. Detect the language independently from each
-full reference channel and use that language for its corresponding separated
-channel. An explicit language override applies to both reference and separated
-channels. Record the resolved language and decoding settings.
+Use transcription, not translation. With multilingual models, detect the
+language independently from each full reference channel and use that language
+for its corresponding separated channel. An explicit language override applies
+to both reference and separated channels. English-only models use English for
+all channels. Record the resolved language and decoding settings.
 
 #### Speaker Embeddings
 
