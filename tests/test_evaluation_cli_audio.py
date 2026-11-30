@@ -177,6 +177,7 @@ def test_cli_loads_and_scores_triple_without_enrollment(tmp_path, core_runtime, 
     """The whole pipeline preserves T/R assignment and valid target-only results."""
     write_triple(tmp_path, channels=channels)
     assert main(["--input_dir", str(tmp_path), "--metrics", "core", "--overwrite"]) == 0
+    assert core_runtime.loads == {"vad": 1, "si_sdr": 1, "stoi": 1}
     (record,) = results_in(tmp_path)
     assert record.inference_hash == "config_with_suffix"
     assert record.output_channels == (("T",) if channels == 1 else ("T", "R"))
@@ -955,12 +956,14 @@ def test_empty_selection_and_permutation_rejection(tmp_path, core_runtime, caplo
     """Empty discovery skips backend preflight; permutation still fails argument parsing."""
 
     def unexpected_preflight(*args, **kwargs):
-        """Fail if discovery loads the default ASR model without any work."""
+        """Fail if discovery loads a model without any work."""
         pytest.fail("Evaluation backend loaded for an empty selection")
 
     monkeypatch.setattr(pipeline, "WhisperAsr", unexpected_preflight)
+    monkeypatch.setattr(pipeline, "DnsmosP808", unexpected_preflight)
     args = ["--input_dir", str(tmp_path)]
     assert main(args) == 0
+    assert main([*args, "--metrics", "dnsmos_p808"]) == 0
     assert "No mixture audio files matched the selection" in caplog.text
 
     mixture = write_triple(tmp_path)

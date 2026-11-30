@@ -1,6 +1,6 @@
 # Zero-configuration evaluation CLI implementation plan
 
-Stages 1–5 are planned.
+Stage 1 is implemented. Stages 2–5 are planned.
 
 ## Objective and scope
 
@@ -79,6 +79,30 @@ Add implementation notes and checks under each stage as work lands.
 Cover first-run downloads, reuse without network access, missing companion
 files, checksum failures, interrupted downloads, and repair of invalid files.
 Assert that metric subsets excluding DNSMOS skip its preflight.
+
+**Implementation notes**
+
+- Preflight verifies both Microsoft models from DNS-Challenge revision
+  `785ab12275d5cf9341c5e946b0eee9f8825ece3b` using the pinned SHA-256 values in
+  the evaluator. The existing TorchMetrics cache serves previously provisioned
+  copies when they match. Both verified digests go into the evaluation ID
+  and reports. The scoring API reuses the preloaded CPU sessions.
+- Publication is per file. Concurrent runs may download the same asset
+  independently because each publishes only bytes with the pinned digest.
+  A failed repair leaves the existing file in place and cleans up the staged
+  download. Any verified file already published can be reused on retry.
+  DNSMOS and WeSpeaker share this logic in the
+  [model cache helper](../../src/realtime_speech_separation/evaluation/model_cache.py).
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and pytest passed in the `audio`
+environment on Python 3.12.13 (268 passed, seven skipped). Offline tests covered
+first-run requests, cache reuse and repair, checksum and interrupted-transfer
+failures, concurrent publication, path-specific load errors, and selection
+gating. The opt-in CPU smoke test scored short and long utterances using
+temporary copies of the existing cached models and blocked both download paths.
+The first-run download was tested with mocked responses.
 
 ### Stage 2 — Use speequal for ViSQOL
 

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from realtime_speech_separation.evaluation import speaker
+from realtime_speech_separation.evaluation import model_cache, speaker
 from realtime_speech_separation.evaluation.speaker import MODEL_NAME, WeSpeaker
 
 
@@ -26,7 +26,7 @@ def test_speaker_cache_downloads_reuses_and_repairs(tmp_path: Path, monkeypatch:
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setattr(speaker, "MODEL_SHA256", sha256(model).hexdigest())
-    monkeypatch.setattr(speaker, "urlopen", download)
+    monkeypatch.setattr(model_cache, "urlopen", download)
     path = speaker.cached_speaker_model()
     assert path == tmp_path / "rtss" / "wespeaker" / speaker.MODEL_REVISION / MODEL_NAME
     assert path.read_bytes() == model
@@ -41,7 +41,7 @@ def test_speaker_cache_downloads_reuses_and_repairs(tmp_path: Path, monkeypatch:
 def test_speaker_cache_rejects_unverified_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Checksum failures leave no model or temporary files in the cache."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.setattr(speaker, "urlopen", lambda url, timeout: BytesIO(b"wrong model"))
+    monkeypatch.setattr(model_cache, "urlopen", lambda url, timeout: BytesIO(b"wrong model"))
     with pytest.raises(RuntimeError, match="did not match the expected SHA-256"):
         speaker.cached_speaker_model()
     assert not any(path.is_file() for path in tmp_path.rglob("*"))

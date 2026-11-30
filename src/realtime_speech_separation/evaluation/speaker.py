@@ -5,17 +5,14 @@
 """Provision the WeSpeaker model and extract reference and separated embeddings."""
 
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass
-from http.client import HTTPException
 from pathlib import Path
-from urllib.request import urlopen
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .audio import EVALUATION_SAMPLE_RATE
+from .model_cache import cache_verified_model
 from .reporting import content_digest
 from .types import (
     IntervalResultStatus,
@@ -35,23 +32,8 @@ def cached_speaker_model() -> Path:
     cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     path = cache_root / "rtss" / "wespeaker" / MODEL_REVISION / MODEL_NAME
     try:
-        if path.is_file() and content_digest(path) == MODEL_SHA256:
-            return path
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Concurrent downloads can each finish safely without exposing partial files.
-        stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{MODEL_NAME}.", delete=False)
-        temporary = Path(stream.name)
-        try:
-            with stream:
-                with urlopen(MODEL_URL, timeout=60) as response:
-                    shutil.copyfileobj(response, stream)
-            if content_digest(temporary) != MODEL_SHA256:
-                raise RuntimeError("downloaded ONNX file did not match the expected SHA-256")
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    except (OSError, HTTPException, RuntimeError) as exc:
+        cache_verified_model(MODEL_URL, path, MODEL_SHA256)
+    except RuntimeError as exc:
         raise RuntimeError(
             f"Cannot cache WeSpeaker model at {path}: {exc}. Use --speaker_model_path for a local copy."
         ) from exc

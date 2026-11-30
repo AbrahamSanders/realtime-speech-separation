@@ -773,8 +773,9 @@ with pre-provisioned assets.
   because its public scoring API loads the sessions lazily. It refreshes the
   cache on pipeline creation so subsequent invocations in the same process
   can pick up replaced models. The CPU sessions are shared by all scores in
-  the run. Missing or invalid assets fail preflight with setup instructions.
-  [Cache setup and checksums](../../README.md#dnsmos-p808-setup) ·
+  the run. Zero-configuration Stage 1 now provisions missing or invalid assets
+  during preflight.
+  [DNSMOS provisioning notes](eval_zero_config.md#stage-1--provision-dnsmos-models-during-preflight) ·
   [Microsoft ONNX assets](https://github.com/microsoft/DNS-Challenge/tree/785ab12275d5cf9341c5e946b0eee9f8825ece3b/DNSMOS/DNSMOS) ·
   [TorchMetrics cache and scoring implementation](https://github.com/Lightning-AI/torchmetrics/blob/v1.8.2/src/torchmetrics/functional/audio/dnsmos.py)
 - The `eval` extra adds `onnxruntime>=1.20.1` and `requests>=2.32.5`.

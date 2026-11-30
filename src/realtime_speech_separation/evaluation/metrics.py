@@ -16,12 +16,19 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .audio import EVALUATION_SAMPLE_RATE
+from .model_cache import cache_verified_model
 from .reporting import content_digest
 from .speaker import ReferencePrototype, WeSpeaker
 from .types import IntervalResultStatus, TokenCounts, TokenErrorResult, Transcript
 from .vad import OVERLAP_MIN_ACTIVE_SAMPLES, UTTERANCE_MIN_ACTIVE_SAMPLES
 
 MODEL_QUALITY_MIN_ACTIVE_SAMPLES = 3 * EVALUATION_SAMPLE_RATE
+DNSMOS_MODEL_REVISION = "785ab12275d5cf9341c5e946b0eee9f8825ece3b"
+DNSMOS_MODEL_URL = f"https://raw.githubusercontent.com/microsoft/DNS-Challenge/{DNSMOS_MODEL_REVISION}/DNSMOS/DNSMOS"
+DNSMOS_MODEL_DIGESTS = {
+    "model_v8.onnx": "9246480c58567bc6affd4200938e77eef49468c8bc7ed3776d109c07456f6e91",
+    "sig_bak_ovr.onnx": "269fbebdb513aa23cddfbb593542ecc540284a91849ac50516870e1ac78f6edd",
+}
 CHARACTER_TOKEN_LANGUAGES = frozenset({"bo", "ja", "km", "lo", "my", "th", "yue", "zh"})
 
 
@@ -343,7 +350,7 @@ class DnsmosP808:
     intrusive: Literal[False] = False
 
     def __init__(self) -> None:
-        """Fingerprint both local assets and preload their TorchMetrics CPU sessions."""
+        """Provision both verified assets and preload their TorchMetrics CPU sessions."""
         import torch
         from onnxruntime.capi import onnxruntime_pybind11_state as ort
         from torchmetrics.functional.audio import dnsmos
@@ -361,28 +368,35 @@ class DnsmosP808:
             "window_seconds": dnsmos.INPUT_LENGTH,
             "min_active_samples": MODEL_QUALITY_MIN_ACTIVE_SAMPLES,
         }
-        companion = "pDNSMOS" if self.parameters["personalized"] else "DNSMOS"
-        model_paths = (
-            f"{dnsmos.DNSMOS_DIR}/DNSMOS/model_v8.onnx",
-            f"{dnsmos.DNSMOS_DIR}/{companion}/sig_bak_ovr.onnx",
-        )
-        try:
-            self.model_digests = {
-                f"dnsmos/{Path(path).name}": content_digest(Path(path).expanduser()) for path in model_paths
-            }
-        except OSError as exc:
-            raise RuntimeError(f"DNSMOS requires both local ONNX models. See the README's DNSMOS setup. {exc}") from exc
+        model_paths = {name: f"{dnsmos.DNSMOS_DIR}/DNSMOS/{name}" for name in DNSMOS_MODEL_DIGESTS}
+        self.model_digests = {}
+        for name, session_path in model_paths.items():
+            path = Path(session_path).expanduser()
+            url = f"{DNSMOS_MODEL_URL}/{name}"
+            try:
+                digest = cache_verified_model(url, path, DNSMOS_MODEL_DIGESTS[name])
+            except RuntimeError as exc:
+                raise RuntimeError(f"Cannot cache DNSMOS model at {path}: {exc}") from exc
+            self.model_digests[f"dnsmos/{name}"] = digest
 
-        # Use the same session cache as the functional API to load each model once.
-        # Refresh it for repeated invocations so a replacement model matches its digest.
+        # Keep the functional API's unexpanded path strings as session cache keys.
         load_session = dnsmos._cached_load_session
         load_session.cache_clear()
         device = torch.device(self.parameters["device"])
-        try:
-            for path in model_paths:
-                load_session(path, device, None)
-        except (*self._scoring_errors, ort.InvalidProtobuf, ort.InvalidGraph, ort.NoModel, ort.NoSuchFile) as exc:
-            raise RuntimeError(f"DNSMOS could not load its models. See the README's DNSMOS setup. {exc}") from exc
+        load_errors = (
+            *self._scoring_errors,
+            OSError,
+            ort.InvalidProtobuf,
+            ort.InvalidGraph,
+            ort.NoModel,
+            ort.NoSuchFile,
+        )
+        for session_path in model_paths.values():
+            try:
+                load_session(session_path, device, None)
+            except load_errors as exc:
+                path = Path(session_path).expanduser()
+                raise RuntimeError(f"Cannot load DNSMOS model at {path}: {exc}") from exc
 
     def __call__(self, estimate: NDArray[np.float32]) -> MetricScore:
         """Score a complete separated utterance at 16 kHz and retain P.808 MOS."""

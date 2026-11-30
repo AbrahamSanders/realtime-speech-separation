@@ -1,17 +1,22 @@
 """Metric adapter contracts with fake runtimes and opt-in native smoke tests."""
 
 import os
+import shutil
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from http.client import IncompleteRead
+from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from realtime_speech_separation.evaluation import metrics
+from realtime_speech_separation.evaluation import metrics, model_cache
 from realtime_speech_separation.evaluation.pipeline import _interval_result
 from realtime_speech_separation.evaluation.types import Interval
 
@@ -289,11 +294,18 @@ def test_visqol_native_failures_and_nonfinite_scores(fake_visqol: SimpleNamespac
 
 @pytest.fixture
 def fake_dnsmos(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_runtime: None) -> SimpleNamespace:
-    """Provide local model files and fake the optional TorchMetrics and ONNX APIs."""
+    """Serve synthetic models without network access or native runtimes."""
     model_dir = tmp_path / "DNSMOS"
-    model_dir.mkdir()
-    for name in ("model_v8.onnx", "sig_bak_ovr.onnx"):
-        (model_dir / name).write_bytes(name.encode())
+    models = {name: name.encode() for name in ("model_v8.onnx", "sig_bak_ovr.onnx")}
+    digests = {name: sha256(content).hexdigest() for name, content in models.items()}
+    monkeypatch.setattr(metrics, "DNSMOS_MODEL_DIGESTS", digests)
+
+    def open_model(url: str, *, timeout: int) -> BytesIO:
+        """Return a fresh response stream for the requested asset."""
+        return BytesIO(models[url.rsplit("/", 1)[-1]])
+
+    download = Mock(side_effect=open_model)
+    monkeypatch.setattr(model_cache, "urlopen", download)
     native = SimpleNamespace(
         **{
             name: type(name, (Exception,), {})
@@ -318,7 +330,33 @@ def fake_dnsmos(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_runtime: N
     monkeypatch.setattr(sys.modules["torch"], "device", str, raising=False)
     monkeypatch.setitem(sys.modules, "onnxruntime.capi", SimpleNamespace(onnxruntime_pybind11_state=native))
     monkeypatch.setitem(sys.modules, "torchmetrics.functional.audio", SimpleNamespace(dnsmos=backend))
-    return SimpleNamespace(model_dir=model_dir, native=native, backend=backend)
+    return SimpleNamespace(model_dir=model_dir, models=models, native=native, backend=backend, download=download)
+
+
+def test_dnsmos_first_run_provisions_both_assets_and_reuses_offline(fake_dnsmos: SimpleNamespace) -> None:
+    """Both files must be published before opening either CPU session."""
+
+    def check_models(*args):
+        """Verify both final files are present at each session load."""
+        assert {path.name: path.read_bytes() for path in fake_dnsmos.model_dir.iterdir()} == fake_dnsmos.models
+
+    load_session = fake_dnsmos.backend._cached_load_session
+    load_session.side_effect = check_models
+    adapter = metrics.DnsmosP808()
+    source = (
+        "https://raw.githubusercontent.com/microsoft/DNS-Challenge/"
+        "785ab12275d5cf9341c5e946b0eee9f8825ece3b/DNSMOS/DNSMOS"
+    )
+    assert [call.args[0] for call in fake_dnsmos.download.call_args_list] == [
+        f"{source}/{name}" for name in fake_dnsmos.models
+    ]
+    assert load_session.call_count == 2
+
+    fake_dnsmos.download.reset_mock()
+    fake_dnsmos.download.side_effect = AssertionError("Verified DNSMOS cache should work offline")
+    offline_adapter = metrics.DnsmosP808()
+    assert offline_adapter.model_digests == adapter.model_digests
+    fake_dnsmos.download.assert_not_called()
 
 
 def test_dnsmos_selects_p808_and_passes_complete_utterance(fake_dnsmos: SimpleNamespace) -> None:
@@ -349,17 +387,87 @@ def test_dnsmos_selects_p808_and_passes_complete_utterance(fake_dnsmos: SimpleNa
         assert call.call_args.kwargs == {"personalized": False, "device": "cpu", "cache_session": True}
 
 
-def test_dnsmos_preflights_both_assets_before_loading(fake_dnsmos: SimpleNamespace) -> None:
-    """A missing companion fails before TorchMetrics can start a download."""
-    companion = fake_dnsmos.model_dir / "sig_bak_ovr.onnx"
-    companion.unlink()
-    with pytest.raises(RuntimeError, match="DNSMOS requires both local ONNX models.*sig_bak_ovr.onnx"):
+@pytest.mark.parametrize("old_contents", [None, b"invalid model"])
+def test_dnsmos_fetches_only_missing_or_invalid_companion(
+    fake_dnsmos: SimpleNamespace, old_contents: bytes | None
+) -> None:
+    """Keep the valid model already in the TorchMetrics cache and provision its companion."""
+    fake_dnsmos.model_dir.mkdir()
+    primary_path = fake_dnsmos.model_dir / "model_v8.onnx"
+    primary_path.write_bytes(fake_dnsmos.models[primary_path.name])
+    companion_path = fake_dnsmos.model_dir / "sig_bak_ovr.onnx"
+    if old_contents is not None:
+        companion_path.write_bytes(old_contents)
+
+    metrics.DnsmosP808()
+    assert companion_path.read_bytes() == fake_dnsmos.models[companion_path.name]
+    fake_dnsmos.download.assert_called_once_with(f"{metrics.DNSMOS_MODEL_URL}/{companion_path.name}", timeout=60)
+
+
+def test_dnsmos_checksum_failure_leaves_only_verified_model(fake_dnsmos: SimpleNamespace) -> None:
+    """Reject unexpected bytes before publishing the companion or opening sessions."""
+    fake_dnsmos.download.side_effect = [BytesIO(fake_dnsmos.models["model_v8.onnx"]), BytesIO(b"wrong model")]
+    with pytest.raises(RuntimeError, match=r"sig_bak_ovr\.onnx: .*did not match the expected SHA-256"):
         metrics.DnsmosP808()
+    assert [path.name for path in fake_dnsmos.model_dir.iterdir()] == ["model_v8.onnx"]
+    fake_dnsmos.backend._cached_load_session.assert_not_called()
+
+
+@pytest.mark.parametrize("old_contents", [None, b"invalid model"])
+def test_dnsmos_interrupted_download_leaves_cache_unchanged(
+    fake_dnsmos: SimpleNamespace, old_contents: bytes | None
+) -> None:
+    """Remove partial staging data and preserve any existing cache entry after failure."""
+
+    class InterruptedResponse(BytesIO):
+        """Yield bytes once before simulating a broken connection."""
+
+        def read(self, size: int = -1) -> bytes:
+            """Raise after the copy has written a partial file."""
+            if self.tell():
+                raise IncompleteRead(b"")
+            return super().read(size)
+
+    primary_path = fake_dnsmos.model_dir / "model_v8.onnx"
+    if old_contents is not None:
+        fake_dnsmos.model_dir.mkdir()
+        primary_path.write_bytes(old_contents)
+    fake_dnsmos.download.side_effect = [InterruptedResponse(b"partial download")]
+    with pytest.raises(RuntimeError, match=r"model_v8\.onnx: .*IncompleteRead"):
+        metrics.DnsmosP808()
+    expected_files = {} if old_contents is None else {primary_path.name: old_contents}
+    assert {path.name: path.read_bytes() for path in fake_dnsmos.model_dir.iterdir()} == expected_files
+    fake_dnsmos.backend._cached_load_session.assert_not_called()
+
+
+def test_concurrent_cache_downloads_publish_only_verified_model(fake_dnsmos: SimpleNamespace) -> None:
+    """Two writers can stage the same model and atomically publish the same verified bytes."""
+    path = fake_dnsmos.model_dir / "model_v8.onnx"
+    url = f"{metrics.DNSMOS_MODEL_URL}/{path.name}"
+    content = fake_dnsmos.models[path.name]
+    digest = sha256(content).hexdigest()
+    downloads_started = Barrier(2, timeout=5)
+
+    def open_model(*args, **kwargs):
+        """Wait until both writers are staging and the final path is still empty."""
+        assert not path.exists()
+        downloads_started.wait()
+        return BytesIO(content)
+
+    fake_dnsmos.download.side_effect = open_model
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(model_cache.cache_verified_model, url, path, digest)
+        second = executor.submit(model_cache.cache_verified_model, url, path, digest)
+        assert first.result() == second.result() == digest
+    assert list(fake_dnsmos.model_dir.iterdir()) == [path]
+    assert path.read_bytes() == content
+
+
+def test_dnsmos_load_failure_identifies_affected_model(fake_dnsmos: SimpleNamespace) -> None:
+    """Report the companion path when its native session fails to load."""
     load_session = fake_dnsmos.backend._cached_load_session
-    load_session.assert_not_called()
-    companion.write_bytes(b"invalid")
-    load_session.side_effect = fake_dnsmos.native.InvalidProtobuf("invalid model")
-    with pytest.raises(RuntimeError, match="DNSMOS could not load its models.*invalid model"):
+    load_session.side_effect = [None, fake_dnsmos.native.InvalidProtobuf("invalid model")]
+    with pytest.raises(RuntimeError, match=r"Cannot load DNSMOS model at .*sig_bak_ovr\.onnx: invalid model"):
         metrics.DnsmosP808()
 
 
@@ -458,14 +566,22 @@ def test_real_visqol_speech_minimum_and_mos_lqo() -> None:
 
 @pytest.mark.metric_backend
 @pytest.mark.skipif(os.environ.get("RTSS_TEST_DNSMOS") != "1", reason="opt-in DNSMOS with provisioned ONNX assets")
-def test_real_dnsmos_scores_short_and_long_utterances(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_dnsmos_scores_short_and_long_utterances(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Use both cached CPU models and exercise repetition and multiple windows offline."""
     from torchmetrics.functional.audio import dnsmos
 
     def unexpected_download(*args, **kwargs):
-        """Fail the smoke test if TorchMetrics tries to provision a model."""
+        """Fail the smoke test if either download path is used."""
         pytest.fail("DNSMOS attempted a download")
 
+    source_dir = Path(dnsmos.DNSMOS_DIR).expanduser() / "DNSMOS"
+    test_cache = tmp_path / "DNSMOS"
+    model_dir = test_cache / "DNSMOS"
+    model_dir.mkdir(parents=True)
+    for name in metrics.DNSMOS_MODEL_DIGESTS:
+        shutil.copyfile(source_dir / name, model_dir / name)
+    monkeypatch.setattr(dnsmos, "DNSMOS_DIR", str(test_cache))
+    monkeypatch.setattr(model_cache, "urlopen", unexpected_download)
     monkeypatch.setattr(dnsmos, "_prepare_dnsmos", unexpected_download)
     time = np.arange(208000) / 16000
     envelope = np.maximum(np.sin(2 * np.pi * 3 * time), 0)

@@ -197,31 +197,11 @@ with `--metrics core dnsmos_p808`. The `eval` extra includes the CPU runtime.
 Evaluation scores separated utterances with at least three seconds of detected
 speech using two local ONNX models.
 
-Run this setup once with network access. For offline deployment, copy the two
-verified files to `~/.torchmetrics/DNSMOS/DNSMOS/` for the account running
-evaluation.
-
-```bash
-(
-    set -eu
-    dnsmos_staging=$(mktemp -d)
-    trap 'rm -r -- "$dnsmos_staging"' EXIT
-    cd "$dnsmos_staging"
-    dnsmos_source=https://raw.githubusercontent.com/microsoft/DNS-Challenge/785ab12275d5cf9341c5e946b0eee9f8825ece3b/DNSMOS/DNSMOS
-    curl --fail --location --output model_v8.onnx "$dnsmos_source/model_v8.onnx"
-    curl --fail --location --output sig_bak_ovr.onnx "$dnsmos_source/sig_bak_ovr.onnx"
-    sha256sum --check <<'EOF'
-9246480c58567bc6affd4200938e77eef49468c8bc7ed3776d109c07456f6e91  model_v8.onnx
-269fbebdb513aa23cddfbb593542ecc540284a91849ac50516870e1ac78f6edd  sig_bak_ovr.onnx
-EOF
-    dnsmos_cache=~/.torchmetrics/DNSMOS/DNSMOS
-    mkdir -p "$dnsmos_cache"
-    install -m 0644 model_v8.onnx sig_bak_ovr.onnx "$dnsmos_cache/"
-)
-```
-
-See the [Stage 7 implementation notes](docs/plans/eval_cli.md#stage-7--add-dnsmos-p808)
-for model provenance and runtime details.
+Evaluation verifies both ONNX files in `~/.torchmetrics/DNSMOS/DNSMOS/` before
+scoring and downloads any missing or invalid file from the pinned Microsoft
+revision. Downloads require network access and a writable cache. Runs with both
+verified files cached can score DNSMOS offline.
+[DNSMOS provisioning notes](docs/plans/eval_zero_config.md#stage-1--provision-dnsmos-models-during-preflight)
 
 #### WeSpeaker setup
 
