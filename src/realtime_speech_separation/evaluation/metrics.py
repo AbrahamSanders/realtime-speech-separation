@@ -287,7 +287,9 @@ class Visqol:
             import_module("speequal.visqol.pb2.similarity_result_pb2")
             self._status_error = import_module("pybind11_abseil.status").StatusNotOk
         except (ImportError, OSError, TypeError, RuntimeError) as exc:
-            raise RuntimeError(f"Install the speequal wheel for ViSQOL. See the README's ViSQOL setup. {exc}") from exc
+            raise RuntimeError(
+                f"Install the speequal wheel for ViSQOL. See the README's managed install. {exc}"
+            ) from exc
 
         extension = Path(visqol_lib_py.__file__)
         model_name = Path(visqol_lib_py.DefaultSpeechModelFile()).name

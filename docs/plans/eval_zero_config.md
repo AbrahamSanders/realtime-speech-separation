@@ -1,6 +1,6 @@
 # Zero-configuration evaluation CLI implementation plan
 
-Stages 1–4 are implemented. Stage 5 is planned.
+Stages 1–5 are implemented and verified.
 
 ## Objective and scope
 
@@ -31,11 +31,11 @@ instructions in the [README](../../README.md#evaluation-cli).
 
 | Component | Implementation | Integration notes |
 | --- | --- | --- |
-| DNSMOS-P.808 | TorchMetrics and CPU ONNX Runtime | Cache both Microsoft ONNX files at the paths TorchMetrics already uses. [Current provisioning](../../README.md#dnsmos-p808-setup) |
+| DNSMOS-P.808 | TorchMetrics and CPU ONNX Runtime | Cache both Microsoft ONNX files at the paths TorchMetrics already uses. [Current provisioning](#stage-1--provision-dnsmos-models-during-preflight) |
 | ViSQOL | `speequal.visqol` | Use a binary wheel with Google's native implementation and speech lattice model. [API and release files](https://pypi.org/project/speequal/3.3.3.post1/) |
 | PESQ | `pesq` and an environment-managed C compiler | Build in pip's isolated build environment using the activated toolchain and the managed Python headers. [PESQ build notes](eval_cli.md#stage-5--add-pesq) |
 | Whisper TER | `pywhispercpp` and JiWER | Download the named model from upstream `main` on a cache miss. Fingerprint the selected local file for the reports. [Binding downloader](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/utils.py) |
-| Silero and WeSpeaker | Packaged Silero VAD and the existing WeSpeaker downloader | Use the Silero model installed with its package and the verified WeSpeaker cache. [WeSpeaker setup](../../README.md#wespeaker-setup) |
+| Silero and WeSpeaker | Packaged Silero VAD and the existing WeSpeaker downloader | Use the Silero model installed with its package and the verified WeSpeaker cache. [Model cache and selection](../../README.md#model-cache-and-selection) |
 
 ## Accepted installation decisions
 
@@ -271,6 +271,49 @@ requests blocked. Download behavior comes from the binding.
   the verified support baseline, first-run disk and network needs, offline
   cache reuse, and optional model selection. Keep the README's general
   Python installation instructions environment-manager neutral.
+
+**Implementation notes**
+
+- Recreated the Stage 3 environment from `environment.eval.yml` in a temporary
+  checkout. The workflow used Miniforge Conda 26.9.4 and Python 3.12.16 on
+  Ubuntu 24.04.4 x86-64 with glibc 2.39. Pip started with an empty cache,
+  built PESQ 0.0.4, and installed the speequal 3.3.3.post1 wheel. The
+  installed environment occupied 4.6 GiB. The default downloads totaled
+  1.73 GB across the two DNSMOS files, WeSpeaker, and Whisper.
+- Used one prepared 7.8-second stereo triple as the smoke fixture because it
+  produced scores for every metric on both channels. The target came from
+  whisper.cpp's JFK sample. The residual used two copies of speequal's
+  `CA01_01.wav` speech clip. The mixture summed both channels, and the
+  separation estimate added low-level crosstalk and fixed-seed noise. The
+  full and core runs used separate temporary input directories and homes.
+- The README now directs full evaluations to the managed install and describes
+  first-run downloads, disk space, offline use, and model selection. The
+  ViSQOL preflight error points to the same instructions.
+  [Managed install](../../README.md#managed-install-for-full-evaluation)
+
+**Checks**
+
+- `python -m pip check` and `rtss.eval --help` passed in the managed environment.
+  The default `rtss.eval --input_dir <dir>` run populated empty model caches
+  and scored all ten metrics on both channels. The recording JSON, pooled
+  summary, and CSV agreed on the evaluation ID, scored counts, and metric
+  values. The summary reported zero invalid recordings and zero failures.
+- The recording and summary model digests matched independently computed
+  SHA-256 hashes of all four downloaded models and the packaged Silero VAD and
+  ViSQOL lattice models. The downloaded Whisper model's SHA-256 was
+  `1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69`.
+  The separately recorded ViSQOL extension digest also matched its file.
+- With socket creation and connections blocked, `--overwrite` recomputed all
+  ten metrics on both channels from the populated caches and wrote a
+  byte-identical recording JSON. The next run used the same network block
+  and omitted `--overwrite`. Its summary reported `reused: 1`, and the
+  recording JSON kept its inode, modification time, and SHA-256.
+- Under the same network block, `--metrics core` scored all five metrics on
+  both channels from an empty model cache. The reports marked the evaluation
+  partial and recorded only the packaged Silero VAD digest. The download
+  caches remained empty.
+- Ruff lint and formatting, `git diff --check`, and pytest passed in the
+  development checkout (268 passed, eight skipped).
 
 ## Validation during implementation
 

@@ -666,7 +666,7 @@ An opt-in wrapper smoke test checks a valid signal and documented error cases.
   the CI versions, Python 3.11 and 3.14. Native execution was verified on Python
   3.12. [PyPI release](https://pypi.org/project/pesq/0.0.4/)
   [Native build requirements](https://github.com/ludlows/PESQ/blob/v0.0.4/setup.py)
-  [Installation and CLI usage](../../README.md#pesq-setup)
+  [Managed installation](../../README.md#managed-install-for-full-evaluation)
 
 **Checks**
 
@@ -719,7 +719,7 @@ opt-in smoke test to establish native short-utterance behavior.
   `4bd031d6c95594ae2cd1d471aa6611bff26b3bbf816528431ff1741bcd798dc6`.
   [Upstream installer](https://github.com/google/visqol/blob/38d0b0163e441047d4429bf07ad09e5b9031d02c/setup.py)
   [Protobuf migration guide](https://protobuf.dev/support/migration/)
-  [Native setup](../../README.md#visqol-setup)
+  [Managed installation](../../README.md#managed-install-for-full-evaluation)
 
 **Checks**
 
@@ -857,7 +857,7 @@ opt-in local check.
   the VoxBlink2-only export at ModelScope dataset revision
   `548e87a3fa9fb727a7d08d1387e1f710093c56dd`, SHA-256
   `1564bb8490c7f7759e293bbc2b2d326b5dc2b79f24e47a0d57f4a24064a58ad9`.
-  [CLI and cache setup](../../README.md#wespeaker-setup) ·
+  [Model cache and selection](../../README.md#model-cache-and-selection) ·
   [WeSpeaker model catalog](https://github.com/wenet-e2e/wespeaker/blob/9fecd6cb4f47475d01761d87c826298dff4ef18c/docs/pretrained.md)
 - The adapter follows the official ONNX example using 16 kHz float32 mono
   audio, waveform scaling by 32768, 80 Kaldi mel bins, 25 ms Hamming windows
@@ -956,7 +956,7 @@ and no prompt/parameter leakage. Keep real large-v3-turbo transcription opt-in.
   pywhispercpp's named downloader on a cache miss, verifies the SHA-256, and
   publishes the file atomically to the binding's model cache. Subsequent runs
   use the cache offline. `--asr_model_path` uses a verified local copy.
-  [Model setup](../../README.md#whisper-setup) ·
+  [Model cache and selection](../../README.md#model-cache-and-selection) ·
   [Binding downloader](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/utils.py)
 - pywhispercpp 1.5.1 returns `((language, probability), all_probabilities)` from
   `Model.auto_detect_language`. RTSS sends the full reference waveform and

@@ -41,7 +41,7 @@ Install the extras needed for your workflow:
 ```bash
 python -m pip install -e '.[inference]'  # rtss.separate
 python -m pip install -e '.[client]'     # rtss.client (includes inference)
-python -m pip install -e '.[eval]'       # rtss.eval with manual dependency setup
+python -m pip install -e '.[eval]'       # rtss.eval in a self-managed environment
 python -m pip install -e '.[training]'   # scripts/training
 python -m pip install -e '.[data]'       # scripts/data_prep and scripts/eval_prep
 ```
@@ -53,20 +53,32 @@ runtime stacks. Python support for extras depends on their dependencies.
 
 ### Managed install for full evaluation
 
-On Linux x86-64 with glibc 2.39 or newer, you can install the full evaluation
-CLI with Conda configured for conda-forge, such as Miniforge. The environment
-includes Python 3.12, the `eval` extra, the compiler and headers for PESQ,
-and the ViSQOL wheel. Run these commands from the repository root.
+The managed install targets Linux x86-64 with glibc 2.39 or newer and installs
+Python 3.12. The full workflow was verified on Ubuntu 24.04 with glibc 2.39.
+Use Conda configured for conda-forge, such as Miniforge, and run these commands
+from the repository root. The environment installs the evaluation dependencies
+and the ViSQOL wheel, and supplies the compiler and Python headers to build
+PESQ automatically.
 
 ```bash
 conda env create --file environment.eval.yml
 conda activate rtss-eval
 ```
 
-With the environment active, run `rtss.eval --input_dir <dir>` to evaluate
-your audio. The first full run needs network access to download missing model
-files and writable caches to store them. Later runs can use the cached models
-offline.
+With the environment active, run `rtss.eval --input_dir <dir>` to evaluate your
+audio. The first full run needs network access to GitHub, ModelScope, and Hugging
+Face to download DNSMOS, WeSpeaker, and Whisper models into writable caches.
+Allow about 2 GB for the default model caches. The tested environment occupied
+about 5 GB, and installation also needs room for temporary package files. Keep
+the caches to evaluate new audio or reuse existing results offline.
+`--metrics core` works offline with empty download caches because Silero VAD
+ships with its package.
+[Stage 5 validation](docs/plans/eval_zero_config.md#stage-5--verify-and-document-the-first-run-workflow)
+
+For a self-managed `.[eval]` install, supply a C compiler and Python development
+headers for PESQ and a compatible speequal wheel for ViSQOL.
+[PESQ build notes](docs/plans/eval_cli.md#stage-5--add-pesq) ·
+[ViSQOL wheel notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol)
 
 ## Usage
 
@@ -97,8 +109,7 @@ rtss.eval \
 `core` runs utterance and overlap SI-SDRi, speech activity, STOI, and STOI
 improvement. Select individual metrics with `--metrics si_sdri activity stoi`,
 or extend the core set with `--metrics core pesq`. The default `--metrics all`
-runs the full protocol. The managed install includes the required speequal
-wheel. Metric subsets are marked as partial evaluations.
+runs the full protocol. Metric subsets are marked as partial evaluations.
 [Managed install](#managed-install-for-full-evaluation) ·
 [Evaluation protocol](docs/evaluation-protocol.md)
 
@@ -138,10 +149,8 @@ intervals carry explicit reasons. Use the pooled summary for corpus scores.
 
 Evaluation processes mixtures sequentially on CPU. Full runs add native
 utterance scoring, ONNX quality and speaker models, and full-channel Whisper
-transcription. Whisper alone needs a 1.62 GB model on disk plus inference memory
-and transcribes each available reference/output channel pair. Use `core` or an
-individual metric to keep development runs small. After installing the runtimes
-and provisioning the assets below, evaluation can run offline.
+transcription for each available reference/output channel pair. Use `core` or an
+individual metric to keep development runs small.
 
 Set OpenMP and MKL thread limits before launching the CLI.
 
@@ -160,95 +169,20 @@ mixture selection.
 [ONNX Runtime threading](https://onnxruntime.ai/docs/performance/tune-performance/threading.html) ·
 [pywhispercpp 1.5.1](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/model.py)
 
-#### PESQ setup
+#### Model cache and selection
 
-The `eval` extra includes the native `pesq` wrapper. Building PESQ from PyPI
-requires a C compiler and Python development headers. Pip's
-isolated build installs Cython and NumPy for the extension. For tested Python
-and NumPy versions, see the
-[Stage 5 implementation notes](docs/plans/eval_cli.md#stage-5--add-pesq).
+DNSMOS verifies and caches its models under `~/.torchmetrics/DNSMOS/DNSMOS/`.
+WeSpeaker caches its verified ONNX export under
+`${XDG_CACHE_HOME:-$HOME/.cache}/rtss/wespeaker/`. Use `--speaker_model_path` to
+select a local WeSpeaker export. [Managed install](#managed-install-for-full-evaluation)
 
-Select PESQ with `--metrics pesq` or add it to the core metrics with
-`--metrics core pesq`.
-
-#### ViSQOL setup
-
-Select ViSQOL with `--metrics visqol` or add it to a subset with
-`--metrics core visqol`. Evaluation loads the speech lattice model bundled with
-speequal's native binding and scores offline. ViSQOL requires at least three
-seconds of detected speech per reference utterance. It takes up to the first
-nine seconds of the span and adds half a second of silence to each end of both
-signals.
-
-For a plain pip install, install the wheel alongside the `eval` extra. The
-wheel was tested on Linux x86-64 with CPython 3.12 and glibc 2.39.
-
-```bash
-python -m pip install --only-binary=speequal 'speequal>=3.3.3.post1'
-```
-
-The source revision, model checksum, and native comparison are in the
-[ViSQOL implementation notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol).
-
-#### DNSMOS-P.808 setup
-
-Select DNSMOS-P.808 with `--metrics dnsmos_p808` or add it to the core metrics
-with `--metrics core dnsmos_p808`. The `eval` extra includes the CPU runtime.
-Evaluation scores separated utterances with at least three seconds of detected
-speech using two local ONNX models.
-
-Evaluation verifies both ONNX files in `~/.torchmetrics/DNSMOS/DNSMOS/` before
-scoring and downloads any missing or invalid file from the pinned Microsoft
-revision. Downloads require network access and a writable cache. Runs with both
-verified files cached can score DNSMOS offline.
-[DNSMOS provisioning notes](docs/plans/eval_zero_config.md#stage-1--provision-dnsmos-models-during-preflight)
-
-#### WeSpeaker setup
-
-Install the `eval` extra to use the multilingual VoxBlink2 SimAMResNet34 ONNX
-export. The extra includes CPU ONNX Runtime and the TorchAudio frontend. When
-choosing PyTorch and TorchAudio builds manually, use compatible builds for the
-same CPU or CUDA variant. Evaluation runs on CPU.
-[TorchAudio compatibility](https://docs.pytorch.org/audio/main/installation.html)
-
-```bash
-rtss.eval \
-    --input_dir=output/eval/dataset_magicodec_131k_60s_dev_metadata \
-    --metrics core speaker_cosine
-```
-
-The first run downloads and verifies the export from ModelScope. A valid cache
-entry under `${XDG_CACHE_HOME:-$HOME/.cache}/rtss/wespeaker/` serves later runs
-offline. You can also supply `--speaker_model_path` to use a local copy. Reference
-and separated utterances each need three seconds of detected speech to produce
-an embedding. The score is raw cosine similarity in `[-1, 1]`. See the
-[Stage 8 implementation notes](docs/plans/eval_cli.md#stage-8--add-wespeaker-similarity)
-for model provenance and validation.
-
-#### Whisper setup
-
-Select `--metrics ter` to measure agreement between the Whisper transcripts
-of the reference and separated audio. The `eval` extra includes pywhispercpp and
-JiWER. TER runs on CPU and defaults to Whisper `large-v3-turbo` (about 1.62 GB).
-Pywhispercpp downloads the chosen model on a cache miss and reuses it offline.
-The recording and summary JSONs include the model's SHA-256, which also goes
-into the evaluation ID.
-
-```bash
-rtss.eval \
-    --input_dir=output/eval/dataset_magicodec_131k_60s_dev_metadata \
-    --metrics ter
-```
-
-Use `--asr_model_name base.en` to choose another named pywhispercpp model.
-English-only models such as `base.en` use English automatically. Multilingual
-models detect the language from each reference channel and use it for the
-paired separated channel. Use `--asr_language en` to select English explicitly.
-TER uses word tokens for languages such as English and character tokens for
-languages such as Mandarin and Japanese. Summaries report language-specific and
-overall TER separately for T and R. Overall TER weights each language by its raw reference
-VAD activity. [TER protocol](docs/evaluation-protocol.md#token-error-rate) ·
-[Whisper implementation notes](docs/plans/eval_zero_config.md#stage-4--use-the-named-whisper-model-and-report-its-actual-digest)
+Whisper defaults to `large-v3-turbo` (1.62 GB) and pywhispercpp stores it under
+`${XDG_DATA_HOME:-$HOME/.local/share}/pywhispercpp/models/` on Linux. Use
+`--asr_model_name base.en` to choose another supported name. English-only models
+use English automatically. Multilingual models detect the language from each
+reference channel and use it for the paired separated channel. Use
+`--asr_language en` to select English explicitly.
+[TER protocol](docs/evaluation-protocol.md#token-error-rate)
 
 ### Usage Notes
 
