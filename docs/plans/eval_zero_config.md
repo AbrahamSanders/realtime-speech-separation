@@ -1,6 +1,6 @@
 # Zero-configuration evaluation CLI implementation plan
 
-Stages 1 and 2 are implemented. Stages 3–5 are planned.
+Stages 1–3 are implemented. Stages 4 and 5 are planned.
 
 ## Objective and scope
 
@@ -134,9 +134,9 @@ observed score differences. Run speequal scoring with networking disabled.
   `38d0b0163e441047d4429bf07ad09e5b9031d02c`. The bundled and legacy lattice
   files both have SHA-256
   `4bd031d6c95594ae2cd1d471aa6611bff26b3bbf816528431ff1741bcd798dc6`.
-- Until Stage 3 provides the managed install, the README gives the separate
-  wheel install command. The plain `.[eval]` extra is still suitable for metric
-  selections that omit ViSQOL. Validation covered Linux x86-64, CPython 3.12,
+- Stage 2 documented the separate wheel install command in the README. The
+  plain `.[eval]` extra is still suitable for metric selections that omit
+  ViSQOL. Validation covered Linux x86-64, CPython 3.12,
   and glibc 2.39. [Wheel metadata](https://pypi.org/project/speequal/3.3.3.post1/#files)
 
 **Checks**
@@ -186,6 +186,45 @@ Create a fresh environment in a supported Linux image without a system C
 compiler, Python development headers, or Bazel. Start with an empty pip wheel
 cache so PESQ really builds. Verify `pip check`, `rtss.eval --help`, and a CPU
 PESQ run from the new environment.
+
+**Implementation notes**
+
+- From a writable checkout on Linux x86-64 with glibc 2.39 or newer, use a
+  Conda installation configured for conda-forge, such as Miniforge. Miniconda's
+  terms-of-service plugin can check configured Anaconda channels before it
+  reads the environment file.
+  [Environment file](../../environment.eval.yml)
+
+  ```bash
+  conda env create --file environment.eval.yml
+  conda activate rtss-eval
+  ```
+
+- The environment is named `rtss-eval`. Conda installs Python 3.12, pip, and
+  the `c-compiler` metapackage from conda-forge. The file uses `nodefaults` to
+  keep other configured channels out of the solve. Conda activates the
+  environment before running pip, putting its compiler on `PATH`. Pip installs
+  the checkout in editable mode with `.[eval]` and applies the wheel-only
+  requirement to speequal. PESQ 0.0.4 is distributed as source, so pip installs
+  its build dependencies in an isolated build environment and compiles it
+  using Conda's Python headers.
+
+**Checks**
+
+The managed install passed with Miniforge's Conda 26.9.4 in a fresh Ubuntu
+24.04.5 x86-64 image with glibc 2.39 and no system C compiler, Python
+development headers, or Bazel. Pip started with an empty cache and caching
+disabled. The PESQ 0.0.4 build log showed isolated Cython and NumPy dependencies
+and `gcc` invocations using the environment's Python 3.12.16 headers. In the
+activated environment, `gcc` resolved to Conda's GCC 15.3.0. Pip installed the
+speequal 3.3.3.post1 wheel.
+
+`python -m pip check` and `rtss.eval --help` passed in the new environment.
+`rtss.eval --metrics pesq` on a temporary synthetic audio triple ran on CPU,
+wrote the result JSON, summary JSON, and recording CSV, and reported a mean
+MOS-LQO of 4.643888 on both channels. Ruff lint and formatting,
+`git diff --check`, and the `audio` pytest suite passed (269 passed, eight
+skipped).
 
 ### Stage 4 — Use the named Whisper model and report its actual digest
 

@@ -41,7 +41,7 @@ Install the extras needed for your workflow:
 ```bash
 python -m pip install -e '.[inference]'  # rtss.separate
 python -m pip install -e '.[client]'     # rtss.client (includes inference)
-python -m pip install -e '.[eval]'       # rtss.eval, including PESQ, WeSpeaker, and Whisper TER
+python -m pip install -e '.[eval]'       # rtss.eval with manual dependency setup
 python -m pip install -e '.[training]'   # scripts/training
 python -m pip install -e '.[data]'       # scripts/data_prep and scripts/eval_prep
 ```
@@ -50,6 +50,23 @@ Inference, training, and codec-based data preparation also require the local
 `MagiCodec` clone described in [the architecture](docs/architecture.md).
 The base and development installs do not load models or require the optional
 runtime stacks. Python support for extras depends on their dependencies.
+
+### Managed install for full evaluation
+
+On Linux x86-64 with glibc 2.39 or newer, you can install the full evaluation
+CLI with Conda configured for conda-forge, such as Miniforge. The environment
+includes Python 3.12, the `eval` extra, the compiler and headers for PESQ,
+and the ViSQOL wheel. Run these commands from the repository root.
+
+```bash
+conda env create --file environment.eval.yml
+conda activate rtss-eval
+```
+
+With the environment active, run `rtss.eval --input_dir <dir>` to evaluate
+your audio. The first full run needs network access to download missing model
+files and writable caches to store them. Later runs can use the cached models
+offline.
 
 ## Usage
 
@@ -80,8 +97,9 @@ rtss.eval \
 `core` runs utterance and overlap SI-SDRi, speech activity, STOI, and STOI
 improvement. Select individual metrics with `--metrics si_sdri activity stoi`,
 or extend the core set with `--metrics core pesq`. The default `--metrics all`
-runs the full protocol and requires the speequal wheel and the model assets
-described below. Metric subsets are marked as partial evaluations.
+runs the full protocol. The managed install includes the required speequal
+wheel. Metric subsets are marked as partial evaluations.
+[Managed install](#managed-install-for-full-evaluation) ·
 [Evaluation protocol](docs/evaluation-protocol.md)
 
 Evaluation uses the supplied mixture, reference, and separated audio and packaged
@@ -162,8 +180,8 @@ seconds of detected speech per reference utterance. It takes up to the first
 nine seconds of the span and adds half a second of silence to each end of both
 signals.
 
-Install the wheel alongside the `eval` extra. The wheel was tested on Linux
-x86-64 with CPython 3.12 and glibc 2.39.
+For a plain pip install, install the wheel alongside the `eval` extra. The
+wheel was tested on Linux x86-64 with CPython 3.12 and glibc 2.39.
 
 ```bash
 python -m pip install --only-binary=speequal 'speequal>=3.3.3.post1'

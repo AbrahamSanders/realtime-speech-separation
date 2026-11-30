@@ -1,0 +1,12 @@
+name: rtss-eval
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - c-compiler
+  - pip:
+      - --only-binary=speequal
+      - -e .[eval]
+      - speequal>=3.3.3.post1
