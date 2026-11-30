@@ -56,9 +56,9 @@ runtime stacks. Python support for extras depends on their dependencies.
 The managed install targets Linux x86-64 with glibc 2.39 or newer and installs
 Python 3.12. The full workflow was verified on Ubuntu 24.04 with glibc 2.39.
 Use Conda configured for conda-forge, such as Miniforge, and run these commands
-from the repository root. The environment installs the evaluation dependencies
-and the ViSQOL wheel, and supplies the compiler and Python headers to build
-PESQ automatically.
+from the repository root. The environment installs prebuilt PESQ from
+conda-forge, the ViSQOL wheel, and the other evaluation dependencies. The
+managed install requires no C compiler or system Python development headers.
 
 ```bash
 conda env create --file environment.eval.yml
@@ -75,8 +75,9 @@ the caches to evaluate new audio or reuse existing results offline.
 ships with its package.
 [Stage 5 validation](docs/plans/eval_zero_config.md#stage-5--verify-and-document-the-first-run-workflow)
 
-For a self-managed `.[eval]` install, supply a C compiler and Python development
-headers for PESQ and a compatible speequal wheel for ViSQOL.
+For a self-managed `.[eval]` install, supply a compatible speequal wheel for
+ViSQOL. If pip builds PESQ from PyPI, it needs a C compiler and Python
+development headers.
 [PESQ build notes](docs/plans/eval_cli.md#stage-5--add-pesq) ·
 [ViSQOL wheel notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol)
 

@@ -19,8 +19,7 @@ instructions in the [README](../../README.md#evaluation-cli).
 - Provision DNSMOS models during preflight for selections that include DNSMOS.
 - Install speequal with the managed environment and use its ViSQOL binding and
   bundled speech lattice model.
-- Let the environment manager provision the C toolchain before pip builds
-  PESQ from its existing PyPI source distribution.
+- Install prebuilt PESQ from conda-forge in the managed environment.
 - Select Whisper by model name, defaulting to `large-v3-turbo`, and record the
   SHA-256 of the file the binding loads.
 - Keep `all` as the default and `core` available for evaluation without model
@@ -33,7 +32,7 @@ instructions in the [README](../../README.md#evaluation-cli).
 | --- | --- | --- |
 | DNSMOS-P.808 | TorchMetrics and CPU ONNX Runtime | Cache both Microsoft ONNX files at the paths TorchMetrics already uses. [Current provisioning](#stage-1--provision-dnsmos-models-during-preflight) |
 | ViSQOL | `speequal.visqol` | Use a binary wheel with Google's native implementation and speech lattice model. [API and release files](https://pypi.org/project/speequal/3.3.3.post1/) |
-| PESQ | `pesq` and an environment-managed C compiler | Build in pip's isolated build environment using the activated toolchain and the managed Python headers. [PESQ build notes](eval_cli.md#stage-5--add-pesq) |
+| PESQ | Prebuilt `pesq` from conda-forge | Use the same backend as the `.[eval]` extra. [Conda-forge builds](https://anaconda.org/conda-forge/pesq/files) |
 | Whisper TER | `pywhispercpp` and JiWER | Download the named model from upstream `main` on a cache miss. Fingerprint the selected local file for the reports. [Binding downloader](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/utils.py) |
 | Silero and WeSpeaker | Packaged Silero VAD and the existing WeSpeaker downloader | Use the Silero model installed with its package and the verified WeSpeaker cache. [Model cache and selection](../../README.md#model-cache-and-selection) |
 
@@ -46,10 +45,10 @@ instructions in the [README](../../README.md#evaluation-cli).
   that package. The wheel's glibc requirement is outside Python dependency
   markers, so use the managed install to select it. Keep the plain `.[eval]`
   extra available for environments and metric subsets that can use it. [Dependency markers](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#environment-markers)
-- Use Conda as the reference environment manager. The managed install should
-  provision the native toolchain and Python dependencies in the same environment
-  with one command. Plain pip installs assume the environment supplies the
-  PESQ toolchain. [Conda environment files](https://docs.conda.io/projects/conda/en/stable/user-guide/tasks/manage-environments.html#creating-an-environment-file-manually)
+- Use Conda as the reference environment manager. Conda installs PESQ before
+  pip installs the evaluation extra. A self-managed install that builds PESQ
+  from PyPI needs a C compiler and Python development headers.
+  [Conda environment files](https://docs.conda.io/projects/conda/en/stable/user-guide/tasks/manage-environments.html#creating-an-environment-file-manually)
 - Use SHA-256 for DNSMOS asset verification and for recording model provenance.
   For Whisper, accept names supported by pywhispercpp and use the digest of its
   resolved file for provenance. A different digest produces a different
@@ -168,24 +167,21 @@ speequal wheel importable, run the native checks in a network-disabled session.
 RTSS_TEST_VISQOL=1 RTSS_TEST_VISQOL_PARITY=1 python -m pytest -s -m metric_backend -k visqol
 ```
 
-### Stage 3 — Provision the PESQ build toolchain on install
+### Stage 3 — Install prebuilt PESQ
 
 - Add a repository-root Conda environment file for the full evaluation CLI.
   Target `conda env create --file environment.eval.yml` from a checkout. Let
-  Conda install Python 3.12, pip, and a C toolchain from conda-forge before the
+  Conda install Python 3.12, pip, and PESQ from conda-forge before the
   pip section installs the editable `.[eval]` extra and the speequal wheel.
-  Use pip's `--only-binary=speequal` for the wheel requirement. [Pip requirements options](https://pip.pypa.io/en/stable/reference/requirements-file-format/#global-options)
-- Verify the pip build uses the compiler selected by environment activation and
-  the managed Python headers. Keep PESQ's isolated source build so pip supplies
-  its Python build dependencies. Keep the compiler inside the environment and
-  keep package installation out of CLI runtime.
+  Use pip's `--only-binary=pesq,speequal` to prevent source builds for both
+  packages. [Pip requirements options](https://pip.pypa.io/en/stable/reference/requirements-file-format/#global-options)
 
 **Tests**
 
 Create a fresh environment in a supported Linux image without a system C
 compiler, Python development headers, or Bazel. Start with an empty pip wheel
-cache so PESQ really builds. Verify `pip check`, `rtss.eval --help`, and a CPU
-PESQ run from the new environment.
+cache. Verify pip uses the Conda-installed PESQ, then run `pip check`,
+`rtss.eval --help`, and a CPU PESQ evaluation from the new environment.
 
 **Implementation notes**
 
@@ -200,30 +196,27 @@ PESQ run from the new environment.
   conda activate rtss-eval
   ```
 
-- The environment is named `rtss-eval`. Conda installs Python 3.12, pip, and
-  the `c-compiler` metapackage from conda-forge. The file uses `nodefaults` to
-  keep other configured channels out of the solve. Conda activates the
-  environment before running pip, putting its compiler on `PATH`. Pip installs
-  the checkout in editable mode with `.[eval]` and applies the wheel-only
-  requirement to speequal. PESQ 0.0.4 is distributed as source, so pip installs
-  its build dependencies in an isolated build environment and compiles it
-  using Conda's Python headers.
+- The environment is named `rtss-eval`. The file uses `nodefaults` to keep
+  other configured channels out of the solve. The Conda-installed `pesq`
+  satisfies the `.[eval]` requirement when pip installs the editable checkout.
+  The Linux x86-64 CPython 3.12 build uses the PESQ 0.0.4 source, was compiled
+  against NumPy 2, and declares `numpy>=1.25,<3` at runtime.
+  [Conda-forge recipe](https://github.com/conda-forge/pesq-feedstock/blob/main/recipe/meta.yaml)
 
 **Checks**
 
-The managed install passed with Miniforge's Conda 26.9.4 in a fresh Ubuntu
-24.04.5 x86-64 image with glibc 2.39 and no system C compiler, Python
-development headers, or Bazel. Pip started with an empty cache and caching
-disabled. The PESQ 0.0.4 build log showed isolated Cython and NumPy dependencies
-and `gcc` invocations using the environment's Python 3.12.16 headers. In the
-activated environment, `gcc` resolved to Conda's GCC 15.3.0. Pip installed the
-speequal 3.3.3.post1 wheel.
+The managed install passed with Miniforge Conda 26.9.4 in a fresh Ubuntu
+24.04.4 x86-64 root filesystem with glibc 2.39 and no C compiler, system Python
+development headers, or Bazel. Conda installed Python 3.12.16, NumPy 2.5.5,
+and `pesq` 0.0.4 build `py312h0ec8046_7`. With pip caching disabled, pip reused
+that PESQ package and installed the speequal 3.3.3.post1 wheel. The installed
+PESQ extension matched the hash recorded by Conda.
 
 `python -m pip check` and `rtss.eval --help` passed in the new environment.
 `rtss.eval --metrics pesq` on a temporary synthetic audio triple ran on CPU,
 wrote the result JSON, summary JSON, and recording CSV, and reported a mean
 MOS-LQO of 4.643888 on both channels. Ruff lint and formatting,
-`git diff --check`, and the `audio` pytest suite passed (269 passed, eight
+`git diff --check`, and the `audio` pytest suite passed (268 passed, eight
 skipped).
 
 ### Stage 4 — Use the named Whisper model and report its actual digest
@@ -274,15 +267,14 @@ requests blocked. Download behavior comes from the binding.
 
 **Implementation notes**
 
-- Recreated the Stage 3 environment from `environment.eval.yml` in a temporary
-  checkout. The workflow used Miniforge Conda 26.9.4 and Python 3.12.16 on
-  Ubuntu 24.04.4 x86-64 with glibc 2.39. Pip started with an empty cache,
-  built PESQ 0.0.4, and installed the speequal 3.3.3.post1 wheel. The
-  installed environment occupied 4.6 GiB. The default downloads totaled
-  1.73 GB across the two DNSMOS files, WeSpeaker, and Whisper.
+- Used the installed [Stage 3 environment](#stage-3--install-prebuilt-pesq)
+  on the Ubuntu 24.04.4 host for the runtime checks. The environment occupied
+  4.1 GiB. The default downloads totaled 1.73 GB across the two DNSMOS files,
+  WeSpeaker, and Whisper.
 - Used one prepared 7.8-second stereo triple as the smoke fixture because it
   produced scores for every metric on both channels. The target came from
-  whisper.cpp's JFK sample. The residual used two copies of speequal's
+  whisper.cpp's JFK sample with shorter pauses so enough detected speech
+  fell within one utterance. The residual used two copies of speequal's
   `CA01_01.wav` speech clip. The mixture summed both channels, and the
   separation estimate added low-level crosstalk and fixed-seed noise. The
   full and core runs used separate temporary input directories and homes.

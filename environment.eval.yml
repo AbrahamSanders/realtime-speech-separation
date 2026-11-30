@@ -5,8 +5,8 @@ channels:
 dependencies:
   - python=3.12
   - pip
-  - c-compiler
+  - pesq>=0.0.4
   - pip:
-      - --only-binary=speequal
+      - --only-binary=pesq,speequal
       - -e .[eval]
       - speequal>=3.3.3.post1
