@@ -1,0 +1,158 @@
+# Zero-configuration evaluation CLI implementation plan
+
+Stages 1–5 are planned.
+
+## Objective and scope
+
+Provide one managed install command from a checkout. After installation,
+`rtss.eval --input_dir <dir>` runs the full CPU evaluation protocol with the
+supplied mixture, reference, and separated audio. The first run can use the
+network to populate writable caches. Subsequent runs can score new inputs
+offline using the cached models.
+
+Build on the [evaluation CLI implementation plan](eval_cli.md). Keep metric
+definitions in the [evaluation protocol](../evaluation-protocol.md) and user
+instructions in the [README](../../README.md#evaluation-cli).
+
+## Changes from the current CLI
+
+- Provision DNSMOS models during preflight for selections that include DNSMOS.
+- Install speequal with the managed environment and use its ViSQOL binding and
+  bundled speech lattice model.
+- Let the environment manager provision the C toolchain before pip builds
+  PESQ from its existing PyPI source distribution.
+- Resolve Whisper by the `large-v3-turbo` model name and record the SHA-256 of
+  the file actually used. Remove the fixed expected digest from model loading.
+- Keep `all` as the default and `core` available for evaluation without model
+  downloads. Keep backend initialization behind metric selection and input
+  discovery.
+
+## Libraries and resources
+
+| Component | Implementation | Integration notes |
+| --- | --- | --- |
+| DNSMOS-P.808 | TorchMetrics and CPU ONNX Runtime | Cache both Microsoft ONNX files at the paths TorchMetrics already uses. [Current provisioning](../../README.md#dnsmos-p808-setup) |
+| ViSQOL | `speequal.visqol` | Use a binary wheel with Google's native implementation and speech lattice model. [API and release files](https://pypi.org/project/speequal/3.3.3.post1/) |
+| PESQ | `pesq` and an environment-managed C compiler | Build in pip's isolated build environment using the activated toolchain and the managed Python headers. [PESQ build notes](eval_cli.md#stage-5--add-pesq) |
+| Whisper TER | `pywhispercpp` and JiWER | Download the named model from upstream `main` on a cache miss. Fingerprint the selected local file for the reports. [Binding downloader](https://github.com/absadiki/pywhispercpp/blob/v1.5.1/pywhispercpp/utils.py) |
+| Silero and WeSpeaker | Packaged Silero VAD and the existing WeSpeaker downloader | Use the Silero model installed with its package and the verified WeSpeaker cache. [WeSpeaker setup](../../README.md#wespeaker-setup) |
+
+## Accepted installation decisions
+
+- Start with Linux x86-64, glibc 2.39 or newer, and CPython 3.12 for the managed
+  install. The speequal release has wheels for CPython 3.12 and 3.14 on that
+  Linux baseline. Verify each target before listing it as supported. [Wheel coverage](https://pypi.org/project/speequal/3.3.3.post1/#files)
+- Add speequal to the managed full-evaluation install and require a wheel for
+  that package. The wheel's glibc requirement is outside Python dependency
+  markers, so use the managed install to select it. Keep the plain `.[eval]`
+  extra available for environments and metric subsets that can use it. [Dependency markers](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#environment-markers)
+- Use Conda as the reference environment manager. The managed install should
+  provision the native toolchain and Python dependencies in the same environment
+  with one command. Plain pip installs assume the environment supplies the
+  PESQ toolchain. [Conda environment files](https://docs.conda.io/projects/conda/en/stable/user-guide/tasks/manage-environments.html#creating-an-environment-file-manually)
+- Use SHA-256 for DNSMOS asset verification and for recording model provenance.
+  For Whisper, accept the named upstream model or an explicit local copy without
+  comparing it to a known digest. A different local file digest produces a
+  different evaluation ID through the existing configuration identity.
+
+## Implementation stages
+
+Stages 1, 2, and 4 can proceed independently. Stage 3 wires the ViSQOL dependency
+from Stage 2 into the managed install. Stage 5 verifies the complete workflow.
+Add implementation notes and checks under each stage as work lands.
+
+### Stage 1 — Provision DNSMOS models during preflight
+
+- Move the README's DNSMOS asset list, pinned Microsoft revision, and expected
+  SHA-256 values into the evaluator. Resolve `model_v8.onnx` and
+  `sig_bak_ovr.onnx` under TorchMetrics' existing non-personalized model path.
+- Reuse valid cached files, including copies provisioned by the current setup.
+  Download missing or invalid files into temporary files, verify their digests,
+  and publish each verified file atomically. Keep incomplete files out of the
+  cache when a download fails or simultaneous runs populate it.
+- Open CPU sessions after both files are ready so the TorchMetrics downloader
+  stays out of preflight. Record both digests in the evaluation configuration.
+  Surface a download, checksum, or load failure with the affected path.
+
+**Tests**
+
+Cover first-run downloads, reuse without network access, missing companion
+files, checksum failures, interrupted downloads, and repair of invalid files.
+Assert that metric subsets excluding DNSMOS skip its preflight.
+
+### Stage 2 — Use speequal for ViSQOL
+
+- Adapt `Visqol` to use speequal's native binding and bundled lattice model.
+  Preserve the protocol's 16 kHz speech mode, padding, input span and activity
+  limits, search radius, and interval outcome handling.
+- Record the speequal and Protobuf versions and the digests of the native
+  extension and lattice model. Record the upstream ViSQOL revision if the
+  package exposes it.
+
+**Tests**
+
+Keep the mocked adapter tests offline. In an opt-in test, compare scores with
+the current Google binding on the same eligible audio pairs and settings.
+Include identical and degraded audio, confirm the model digest, and record the
+observed score differences. Run speequal scoring with networking disabled.
+
+### Stage 3 — Provision the PESQ build toolchain on install
+
+- Add a repository-root Conda environment file for the full evaluation CLI.
+  Target `conda env create --file environment.eval.yml` from a checkout. Let
+  Conda install Python 3.12, pip, and a C toolchain from conda-forge before the
+  pip section installs the editable `.[eval]` extra and the speequal wheel.
+  Use pip's `--only-binary=speequal` for the wheel requirement. [Pip requirements options](https://pip.pypa.io/en/stable/reference/requirements-file-format/#global-options)
+- Verify the pip build uses the compiler selected by environment activation and
+  the managed Python headers. Keep PESQ's isolated source build so pip supplies
+  its Python build dependencies. Keep the compiler inside the environment and
+  keep package installation out of CLI runtime.
+
+**Tests**
+
+Create a fresh environment in a supported Linux image without a system C
+compiler, Python development headers, or Bazel. Start with an empty pip wheel
+cache so PESQ really builds. Verify `pip check`, `rtss.eval --help`, and a CPU
+PESQ run from the new environment.
+
+### Stage 4 — Use the named Whisper model and report its actual digest
+
+- Keep `large-v3-turbo` as the pywhispercpp model name. Download from the
+  binding's upstream `main` URL on a cache miss. Keep temporary staging and
+  atomic publication so interrupted downloads leave the final cache path clear.
+- Reuse the cached model offline and keep `--asr_model_path` as an optional
+  local override. Pass the resolved file to the binding and report load errors
+  for unreadable or unusable models. Compute the selected file's actual SHA-256
+  during preflight and use it in both the reports and evaluation identity.
+  Treat F16 as the expected default download and describe overrides by the
+  provenance that can be established for the selected file.
+
+**Tests**
+
+Cover a cache-miss download with bytes that differ from the old digest, offline
+cache reuse, and an explicit model path. Check that changing the file changes
+the reported digest and evaluation ID. Confirm a failed download leaves no
+partial entry at the final cache path.
+
+### Stage 5 — Verify and document the first-run workflow
+
+- In the clean environment from Stage 3, run `rtss.eval --input_dir <dir>` on
+  temporary prepared audio triples with empty model caches and network access.
+  Select inputs with eligible speech for every metric. Check the result JSON,
+  pooled summary, CSV, and recorded model digests.
+- Run again with the network disabled and use `--overwrite` to verify that all
+  metrics can score from the populated caches. Then run normally to verify
+  result reuse. Check that a separate `--metrics core` run works offline with
+  empty download caches.
+- Replace the README's manual DNSMOS and ViSQOL setup with a link to the
+  managed install instructions, including automatic PESQ provisioning. Describe
+  the verified support baseline, first-run disk and network needs, offline
+  cache reuse, and optional model path overrides. Keep the README's general
+  Python installation instructions environment-manager neutral.
+
+## Validation during implementation
+
+Run the repository checks described in [AGENTS.md](../../AGENTS.md#code-and-checks).
+Keep routine tests offline and CPU-only. Run real backend scoring, the clean
+install, and the first-download smoke tests on demand. Use temporary audio,
+environment, and cache locations so existing assets cannot mask setup failures.
