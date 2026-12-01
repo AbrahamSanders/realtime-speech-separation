@@ -6,9 +6,9 @@ dependencies:
   - python=3.12
   - pip
   - pesq>=0.0.4
-  - pip:
-      - --only-binary=pesq,speequal
-      - -e .[eval]
-      - torch>=2.13
-      - onnxruntime-gpu[cuda,cudnn]>=1.32
-      - speequal>=3.3.3.post1
+  - gxx_linux-64>=11,<16
+  - cuda-version>=13,<14
+  - cuda-nvcc
+  - cuda-cudart-dev
+  - cuda-driver-dev
+  - libcublas-dev

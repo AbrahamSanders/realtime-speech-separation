@@ -170,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     input_group.add_argument(
         "--gpu",
         action="store_true",
-        help="Run Silero VAD, SI-SDR, DNSMOS, and WeSpeaker on the first visible CUDA device. Requires a selection without TER.",
+        help="Run Silero VAD, SI-SDR, DNSMOS, WeSpeaker, and Whisper on the first visible CUDA device.",
     )
     input_group.add_argument(
         "--speaker_model_path",

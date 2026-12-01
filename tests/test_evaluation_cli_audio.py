@@ -537,15 +537,18 @@ def asr_runtime(core_runtime, monkeypatch):
     class FakeWhisperAsr:
         """Make channel assignment, failures, and provenance visible to the CLI tests."""
 
-        def __init__(self, name, language):
-            """Capture the model name and language override passed to preflight."""
+        def __init__(self, name, language, *, device):
+            """Capture Whisper configuration passed to preflight."""
             core_runtime.loads["asr"] += 1
+            core_runtime.devices["asr"] = device
             state.model_name = name
             self.language = language
             self.backend_version = "test-whisper"
             self.model_filename = f"ggml-{name}.bin"
             self.model_digest = state.model_digest
             self.parameters = {"model": name, "language_override": language}
+            if str(device) != "cpu":
+                self.parameters["device"] = str(device)
 
         def transcribe_reference(self, waveform):
             """Transcribe a reference and resolve its language from the channel marker."""
@@ -1130,14 +1133,29 @@ def test_cli_cuda_unavailable_before_any_backends(tmp_path, core_runtime, fake_c
     assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
 
 
-def test_cli_cuda_rejects_pending_metric_backends(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
-    """An explicit GPU request reports any selected backend pending CUDA support."""
+def test_cli_cuda_includes_whisper_in_default_selection(tmp_path, core_runtime, asr_runtime, fake_cuda) -> None:
+    """Run full evaluation on CUDA and persist Whisper's device along with scored TER."""
     write_triple(tmp_path)
-    asr = Mock(side_effect=AssertionError("Unexpected model initialization"))
+    args = ["--input_dir", str(tmp_path), "--gpu", "--speaker_model_path", str(tmp_path / MODEL_NAME)]
+    assert main(args) == 0
+    assert core_runtime.devices["asr"] is core_runtime.devices["vad"] is fake_cuda.device.return_value
+    (record,) = results_in(tmp_path)
+    assert record.configuration.metrics == tuple(sorted(ALL_METRICS))
+    assert record.configuration.parameters["asr"]["device"] == "cuda:0"
+    assert record.channels["T"].ter.status == "scored"
+    assert record.channels["R"].ter.status == "scored"
+    assert record.configuration.model_digests[f"ggml-{DEFAULT_ASR_MODEL_NAME}.bin"] == asr_runtime.model_digest
+
+
+def test_cli_cuda_rejects_failed_whisper_preflight(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
+    """Stop the full evaluation before reports when CUDA Whisper placement fails."""
+    write_triple(tmp_path)
+    asr = Mock(side_effect=RuntimeError("Whisper TER CUDA initialization failed on cuda:0"))
     monkeypatch.setattr(pipeline, "WhisperAsr", asr)
     assert main(["--input_dir", str(tmp_path), "--gpu"]) == 1
+    asr.assert_called_once_with(DEFAULT_ASR_MODEL_NAME, None, device=fake_cuda.device.return_value)
     assert not core_runtime.loads
-    assert "CUDA support is pending for ter" in caplog.text
+    assert "Whisper TER CUDA initialization failed on cuda:0" in caplog.text
     assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
 
 

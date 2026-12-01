@@ -151,11 +151,12 @@ and pools the selected results into JSON and recording CSV reports.
 [Reporting](../src/realtime_speech_separation/evaluation/reporting.py)
 
 Evaluation defaults to CPU. With `--gpu`, Silero VAD, the shared SI-SDR adapter,
-DNSMOS, and WeSpeaker use the first visible CUDA device. DNSMOS mel features and
-WeSpeaker filterbanks are computed on CPU. The verified ONNX provider and CUDA
-device settings are part of the report configuration and evaluation ID. CUDA
-evaluation currently requires a metric selection that omits TER.
-[CUDA setup](plans/eval_gpu.md#managed-cuda-install)
+DNSMOS, WeSpeaker, and Whisper use the first visible CUDA device when selected.
+DNSMOS mel features, WeSpeaker filterbanks, and TER edit counts are computed on
+CPU. Whisper uses a CUDA build of pywhispercpp with flash attention enabled.
+The verified ONNX provider, CUDA device settings, and Whisper context options
+are part of the report configuration and evaluation ID.
+[Managed NVIDIA GPU install](../README.md#nvidia-gpu)
 
 See the evaluation protocol for metric definitions and aggregation rules, and the
 README for setup, metric selection, and report formats.

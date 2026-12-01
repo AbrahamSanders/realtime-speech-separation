@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,13 +22,17 @@ def whisper_runtime(tmp_path, monkeypatch):
     path.write_bytes(b"test-model")
     monkeypatch.setattr(asr, "version", lambda name: f"test-{name}")
     monkeypatch.setattr(metrics, "version", lambda name: f"test-{name}")
-    state = SimpleNamespace(path=path, detections=[], decodes=[], edits=[], probability=0.8)
+    state = SimpleNamespace(
+        path=path, detections=[], decodes=[], edits=[], probability=0.8, native_log="", log_callback=None
+    )
 
     class Model:
         """Simulate the binding's persistent decode parameters and stripped segments."""
 
         def __init__(self, model, **options):
-            """Record the requested name and CPU settings, then expose the resolved path."""
+            """Record the requested context and emit the configured native diagnostics."""
+            if state.log_callback is not None:
+                state.log_callback(2, state.native_log)
             state.loaded = (model, options)
             self.model_path = str(state.path)
             self.settings = {}
@@ -47,6 +52,7 @@ def whisper_runtime(tmp_path, monkeypatch):
         def transcribe(self, waveform, **settings):
             """Retain overrides between calls and return two segments."""
             assert waveform.ndim == 1 and waveform.dtype == np.float32 and waveform.flags.c_contiguous
+            assert state.log_callback is None
             self.settings.update(settings)
             state.decodes.append((waveform.copy(), self.settings.copy()))
             self.settings.update(language="stale", no_context=False, initial_prompt="stale", prompt_tokens=[5])
@@ -63,6 +69,11 @@ def whisper_runtime(tmp_path, monkeypatch):
         state.edits.append(("character", reference, separated))
         return SimpleNamespace(hits=7, substitutions=0, deletions=0, insertions=0)
 
+    def whisper_log_set(callback):
+        """Simulate the process-wide native logger."""
+        state.log_callback = callback
+
+    monkeypatch.setitem(sys.modules, "_pywhispercpp", SimpleNamespace(whisper_log_set=whisper_log_set))
     monkeypatch.setitem(sys.modules, "pywhispercpp.model", SimpleNamespace(Model=Model))
     monkeypatch.setitem(
         sys.modules,
@@ -100,6 +111,52 @@ def test_adapter_uses_full_contiguous_channels_and_resets_decode_settings(whispe
         assert settings == {"language": language, **asr.DECODE_OPTIONS}
     assert state.edits == [("word", "one two", "one two")] * 2
     assert reference == Transcript("One! Two.", "one two", "fr")
+
+
+_CUDA_MODEL_LOG = "whisper_model_load:        CUDA0 total size = 1617.55 MB\n"
+_CUDA_BACKEND_LOG = "whisper_backend_init_gpu: using CUDA0 backend\n"
+_DECODE_BUFFER_LOG = "whisper_init_state: compute buffer (decode) =  95.91 MB\n"
+
+
+def test_adapter_uses_verified_cuda_context(whisper_runtime):
+    """Record CUDA and flash attention after load, and retain pairing for transcription."""
+    state = whisper_runtime
+    state.native_log = _CUDA_MODEL_LOG + _CUDA_BACKEND_LOG + _DECODE_BUFFER_LOG
+    adapter = asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, None, device="cuda:0")
+    assert adapter.parameters["device"] == "cuda:0"
+    assert state.loaded == (
+        asr.DEFAULT_ASR_MODEL_NAME,
+        {"params_sampling_strategy": 0, "context_params": {"use_gpu": True, "flash_attn": True, "gpu_device": 0}},
+    )
+    assert adapter.parameters["model_options"] == state.loaded[1]
+    waveform = np.ones(16000, dtype=np.float32)
+    reference = adapter.transcribe_reference(waveform)
+    separated = adapter.transcribe_separated(waveform, reference.language)
+    assert len(state.detections) == 1
+    assert separated == reference == Transcript("One! Two.", "one two", "fr")
+
+
+@pytest.mark.parametrize(
+    "native_log",
+    [
+        "whisper_init_with_params_no_state: use gpu = 1\n"
+        "whisper_model_load: CPU total size = 1617.55 MB\n"
+        "whisper_backend_init_gpu: no GPU found\n" + _DECODE_BUFFER_LOG,
+        _CUDA_MODEL_LOG + _CUDA_BACKEND_LOG + _DECODE_BUFFER_LOG.replace("(decode)", "(encode)"),
+        _CUDA_MODEL_LOG
+        + _CUDA_BACKEND_LOG
+        + "whisper_backend_init_gpu: failed to initialize CUDA0 backend\n"
+        + _DECODE_BUFFER_LOG,
+        _CUDA_MODEL_LOG + _CUDA_BACKEND_LOG.replace("CUDA0", "CUDA1") + _DECODE_BUFFER_LOG,
+    ],
+    ids=["cpu-only-build", "null-context", "cuda-startup-failed", "wrong-device"],
+)
+def test_adapter_rejects_unverified_cuda(whisper_runtime, native_log):
+    """Require CUDA0 model buffers and backend startup during preflight."""
+    whisper_runtime.native_log = native_log
+    with pytest.raises(RuntimeError, match=r"Whisper TER CUDA initialization failed on cuda:0.*GGML_CUDA=1"):
+        asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, None, device="cuda:0")
+    assert whisper_runtime.log_callback is None
 
 
 def test_override_and_invalid_detection(whisper_runtime):
@@ -191,3 +248,37 @@ def test_native_large_v3_turbo(monkeypatch):
     assert separated == reference
     score = metrics.Ter()
     assert score(reference, separated).counts == TokenCounts(0, 0, 0, len(reference.normalized.split()), "word", "en")
+
+
+@pytest.mark.metric_backend
+@pytest.mark.skipif(os.environ.get("RTSS_TEST_EVAL_ASR_CUDA") != "1", reason="requires CUDA Whisper and local assets")
+def test_native_large_v3_turbo_cuda(monkeypatch):
+    """Verify the scheduler's actual flash attention backend during paired CUDA transcription."""
+    import _pywhispercpp as binding
+    from pywhispercpp import utils
+
+    assets = Path(os.environ["RTSS_ASR_TEST_ASSETS"])
+    monkeypatch.setattr(utils, "MODELS_DIR", assets)
+    monkeypatch.setenv("GGML_SCHED_DEBUG", "2")
+    waveform, rate = sf.read(assets / "jfk.wav", dtype="float32")
+    assert rate == 16000
+    adapter = asr.WhisperAsr(asr.DEFAULT_ASR_MODEL_NAME, None, device="cuda:0")
+
+    # The default native logger drops debug messages containing per-operation placements.
+    diagnostics = []
+    binding.whisper_log_set(lambda level, message: diagnostics.append(message))
+    try:
+        reference = adapter.transcribe_reference(waveform)
+        separated = adapter.transcribe_separated(waveform, reference.language)
+    finally:
+        binding.whisper_log_set(None)
+
+    assert reference.language == "en"
+    assert "what your country can do for you" in reference.normalized
+    assert separated == reference
+    score = metrics.Ter()
+    assert score(reference, separated).counts == TokenCounts(0, 0, 0, len(reference.normalized.split()), "word", "en")
+    log = "".join(diagnostics)
+    placements = re.findall(r"^node #\s*\d+ \(FLASH_ATTN\):[^\n]*?\[\s*(\w+)\s", log, re.MULTILINE)
+    expected = os.environ.get("RTSS_ASR_TEST_FLASH_ATTN_BACKEND", "CUDA0")
+    assert set(placements) == {expected}

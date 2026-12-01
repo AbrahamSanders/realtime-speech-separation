@@ -183,10 +183,6 @@ class EvaluationPipeline:
         device: str | torch.device = "cpu"
         if gpu:
             device = _cuda_device()
-            if "ter" in metrics:
-                raise EvaluationUnavailableError(
-                    "CUDA support is pending for ter. Use CPU mode for TER or select metrics that omit ter."
-                )
         adapters: dict[str, IntervalAdapter] = {}
         speaker_extractor = None
         asr_adapter = None
@@ -194,7 +190,7 @@ class EvaluationPipeline:
         # Import and initialize only requested metric families, before any output writes.
         try:
             if "ter" in metrics:
-                asr_adapter = WhisperAsr(asr_model_name, asr_language)
+                asr_adapter = WhisperAsr(asr_model_name, asr_language, device=device)
                 ter_adapter = Ter()
             if "speaker_cosine" in metrics:
                 speaker_extractor = WeSpeaker(speaker_model_path, device=device)

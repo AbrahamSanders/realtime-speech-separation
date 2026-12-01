@@ -53,27 +53,47 @@ runtime stacks. Python support for extras depends on their dependencies.
 
 ### Managed install for full evaluation
 
-The managed install targets Linux x86-64 with glibc 2.39 or newer and installs
-Python 3.12. The full workflow was verified on Ubuntu 24.04 with glibc 2.39.
-Use Conda configured for conda-forge, such as Miniforge, and run these commands
-from the repository root. The environment installs prebuilt PESQ from
-conda-forge, the ViSQOL wheel, and the other evaluation dependencies. The
-managed install requires no C compiler or system Python development headers.
+The managed installs use Python 3.12 on Linux x86-64 with glibc 2.39 or newer.
+Use Conda configured for conda-forge, such as Miniforge, and run the setup from
+the repository root. Both installs include prebuilt PESQ and ViSQOL.
+
+#### CPU
+
+The CPU setup uses prebuilt packages and can also be run directly with
+`conda env create --file environment.eval.yml`.
 
 ```bash
-conda env create --file environment.eval.yml
+bash scripts/setup_eval.sh cpu
 conda activate rtss-eval
+rtss.eval --input_dir eval_inputs
 ```
 
-With the environment active, run `rtss.eval --input_dir <dir>` to evaluate your
-audio. The first full run needs network access to GitHub, ModelScope, and Hugging
+#### NVIDIA GPU
+
+The GPU setup requires an NVIDIA driver compatible with CUDA 13. It installs
+the CUDA toolkit and a C++ compiler in the Conda environment, builds a CUDA
+Whisper wheel, and then installs the evaluation dependencies. The order lets
+the eval extra reuse the CUDA wheel. The build targets the visible GPU
+architecture by default.
+
+```bash
+bash scripts/setup_eval.sh gpu
+conda activate rtss-eval-gpu
+CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
+```
+
+#### First run and model caches
+
+The first full run needs network access to GitHub, ModelScope, and Hugging
 Face to download DNSMOS, WeSpeaker, and Whisper models into writable caches.
-Allow about 2 GB for the default model caches. The tested environment occupied
+Allow about 2 GB for the default model caches. The tested CPU environment occupied
 about 5 GB, and installation also needs room for temporary package files. Keep
 the caches to evaluate new audio or reuse existing results offline.
 `--metrics core` works offline with empty download caches because Silero VAD
 ships with its package.
 [Stage 5 validation](docs/plans/eval_zero_config.md#stage-5--verify-and-document-the-first-run-workflow)
+
+### Self-managed evaluation
 
 For a self-managed `.[eval]` install, supply a compatible speequal wheel for
 ViSQOL. For DNSMOS or WeSpeaker, install exactly one ONNX Runtime distribution.
@@ -82,7 +102,7 @@ supports CPU evaluation. If pip builds PESQ from PyPI, it needs a C compiler and
 development headers.
 [PESQ build notes](docs/plans/eval_cli.md#stage-5--add-pesq) ·
 [ViSQOL wheel notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol) ·
-[CUDA install and ONNX Runtime setup](docs/plans/eval_gpu.md#managed-cuda-install)
+[Self-managed CUDA setup](docs/plans/eval_gpu.md#self-managed-cuda-install)
 
 ## Usage
 
@@ -124,15 +144,16 @@ supports target-only output. Evaluation resamples the audio to 16 kHz. The three
 files must already be aligned and must have equal lengths of at least one second
 after resampling.
 
-Use `--gpu` with a selection that omits `ter` to run Silero VAD, SI-SDR,
-DNSMOS, and WeSpeaker on the first visible CUDA device. Set
-`CUDA_VISIBLE_DEVICES` to choose which GPU the process sees first.
+Use `--gpu` to run Silero VAD, SI-SDR, DNSMOS, WeSpeaker, and Whisper on the
+first visible CUDA device when selected. The default metric selection requires a
+CUDA build of pywhispercpp for TER. Set `CUDA_VISIBLE_DEVICES` to choose which
+GPU the process sees first.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu --metrics core dnsmos_p808 speaker_cosine
+CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
 ```
 
-[CUDA install and supported metrics](docs/plans/eval_gpu.md#managed-cuda-install)
+[Managed NVIDIA GPU install](#nvidia-gpu)
 
 #### Reports and dataset selections
 

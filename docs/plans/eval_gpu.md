@@ -1,7 +1,7 @@
 # Optional GPU support for the evaluation CLI implementation plan
 
-Stages 1 and 2 are implemented. Resume with
-[Stage 3 — Enable CUDA Whisper for TER](#stage-3--enable-cuda-whisper-for-ter).
+Stages 1 through 3 are implemented. Resume with
+[Stage 4 — Verify reports and document the workflow](#stage-4--verify-reports-and-document-the-workflow).
 
 ## Objective and scope
 
@@ -203,23 +203,18 @@ the CPU result produced by the GPU wheel.
 
 #### Managed CUDA install
 
-From the repository root on Linux x86-64 with glibc 2.39 or newer, use a
-Conda installation configured for conda-forge, such as Miniforge. The host
-needs an NVIDIA driver compatible with CUDA 13.
-[NVIDIA CUDA compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)
-
-```bash
-conda env create --file environment.eval-gpu.yml
-conda activate rtss-eval-gpu
-CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu --metrics core dnsmos_p808 speaker_cosine
-```
-
-The managed CUDA file uses the Linux PyPI CUDA 13 builds of PyTorch and
-TorchAudio with the CUDA and cuDNN libraries supplied by the PyTorch and
-`onnxruntime-gpu` wheel dependencies. It installs the same prebuilt PESQ and
-speequal packages as the managed CPU file.
+Use the shared setup command documented in the README. It runs the CPU
+environment definition directly in CPU mode. In GPU mode it creates the Conda
+environment, builds and installs CUDA Whisper, then installs the eval extra.
+The Whisper build targets the visible GPU architecture by default. Set
+`CMAKE_CUDA_ARCHITECTURES` to target a known GPU architecture such as `90` for
+Hopper. Set `CMAKE_BUILD_PARALLEL_LEVEL` to change the build concurrency.
+[Managed install](../../README.md#managed-install-for-full-evaluation) ·
+[Setup script](../../scripts/setup_eval.sh) ·
 [CUDA environment](../../environment.eval-gpu.yml) ·
 [CPU environment](../../environment.eval.yml)
+
+#### Self-managed CUDA install
 
 For self-managed installations, use the same `.[eval]` extra and install
 exactly one ONNX Runtime wheel when using DNSMOS or WeSpeaker.
@@ -228,6 +223,22 @@ exactly one ONNX Runtime wheel when using DNSMOS or WeSpeaker.
 - For CUDA 13, use compatible CUDA builds of PyTorch and TorchAudio and run
   `python -m pip install 'onnxruntime-gpu[cuda,cudnn]>=1.32'`.
   [CUDA library compatibility](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
+
+For CUDA TER in a self-managed install, make a CUDA toolkit and compatible
+C++ compiler available to CMake. Adjust `/usr/local/cuda/lib64` in the command
+below if your toolkit libraries are installed elsewhere. Build pywhispercpp
+1.5.1 from source before installing the eval extra. `--force-reinstall` also
+replaces a CPU wheel of the same version in an existing environment.
+[CUDA compiler requirements](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/#host-compiler-support-policy) ·
+[pywhispercpp CUDA build](https://github.com/absadiki/pywhispercpp/tree/v1.5.1#nvidia-gpu-support)
+
+```bash
+DEBUG=0 GGML_CUDA=1 CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+  CMAKE_INSTALL_RPATH='$ORIGIN;/usr/local/cuda/lib64' \
+  python -m pip install --force-reinstall --no-deps --no-cache-dir \
+  --no-binary=pywhispercpp 'pywhispercpp==1.5.1'
+python -m pip install -e '.[eval]'
+```
 
 ### Stage 3 — Enable CUDA Whisper for TER
 
@@ -259,6 +270,49 @@ Exercise CPU mode with the same build to verify CPU scoring. Check backend
 placement when the CUDA flash attention kernel is unavailable. The ggml
 scheduler can place an unsupported operation on another backend, so verify
 placement directly. [ggml scheduler](https://github.com/ggml-org/whisper.cpp/blob/f24588a/ggml/src/ggml-backend.cpp#L1063-L1091)
+
+**Implementation notes**
+
+- The managed install builds pywhispercpp 1.5.1 to use the release verified
+  with the CUDA placement checks. The wheel locates bundled native libraries
+  and Conda's CUDA libraries through its runtime search paths.
+- CUDA preflight checks the `CUDA0` model buffer, backend startup, and completed
+  decoder workspace allocation. The sequential CLI captures initialization with
+  the binding's process-wide log callback and restores its default logger after
+  model construction. CPU loads retain their existing context options and
+  evaluation identities for matching backend versions and model bytes.
+- An explicit CUDA request requires the model and backend to initialize on
+  `cuda:0`. The `flash_attn` field records the context option. Operation placement
+  is decided by ggml, which may schedule an individual operation on CPU. The
+  opt-in test inspects the backend for flash attention operations during real
+  language detection and transcription with a cached `ggml-large-v3-turbo.bin`
+  and `jfk.wav`. It expects CUDA0 by default. A diagnostic build with
+  `-DGGML_CUDA_FA=OFF` can set `RTSS_ASR_TEST_FLASH_ATTN_BACKEND=CPU` to check the
+  fallback placement.
+
+  ```bash
+  CUDA_VISIBLE_DEVICES=0 RTSS_TEST_ASR=1 RTSS_TEST_EVAL_ASR_CUDA=1 \
+    RTSS_ASR_TEST_ASSETS=/path/to/assets python -m pytest tests/test_evaluation_asr.py
+  ```
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and pytest passed in `audio`
+(294 passed, 12 skipped). The opt-in Whisper tests passed on an H200 NVL
+exposed as `cuda:0`. The CUDA wheel ran both CPU and CUDA transcription with
+reference-language detection and paired TER scoring. Scheduler diagnostics
+assigned `FLASH_ATTN` to `CUDA0`, and Nsight Systems recorded CUDA flash
+attention kernels. With `GGML_CUDA_FA=OFF`, the scheduler assigned the same
+operation to CPU while the model and backend initialized on `CUDA0`. The
+published CPU wheel failed CUDA preflight before writing reports.
+
+The fresh managed environment built pywhispercpp 1.5.1 with the Conda CUDA
+13.5 toolkit, kept that wheel when installing `.[eval]`, and passed
+`python -m pip check`. A TER-only CLI smoke test used a temporary triple
+made from `jfk.wav`. CPU scoring with CUDA hidden and CUDA scoring on the
+H200 produced identical transcripts and zero edits over 22 English words
+per channel. Both modes shared model digests, used distinct evaluation IDs,
+and reused their own reports on repeat runs.
 
 ### Stage 4 — Verify reports and document the workflow
 
