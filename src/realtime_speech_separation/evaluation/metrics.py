@@ -1,8 +1,10 @@
-"""Lazy CPU metric adapters for the evaluation pipeline.
+"""Lazy metric adapters for the evaluation pipeline.
 
 Interval adapters declare their duration threshold in `parameters`. Their
 `intrusive` flag indicates whether scoring requires a reference waveform.
 """
+
+from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
@@ -10,7 +12,7 @@ from dataclasses import dataclass
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -21,6 +23,9 @@ from .reporting import content_digest
 from .speaker import ReferencePrototype, WeSpeaker
 from .types import IntervalResultStatus, TokenCounts, TokenErrorResult, Transcript
 from .vad import OVERLAP_MIN_ACTIVE_SAMPLES, UTTERANCE_MIN_ACTIVE_SAMPLES
+
+if TYPE_CHECKING:
+    import torch
 
 MODEL_QUALITY_MIN_ACTIVE_SAMPLES = 3 * EVALUATION_SAMPLE_RATE
 DNSMOS_MODEL_REVISION = "785ab12275d5cf9341c5e946b0eee9f8825ece3b"
@@ -98,7 +103,7 @@ class SpeakerCosine:
         self.parameters = extractor.parameters
         self.versions = extractor.versions
 
-    def with_prototype(self, prototype: ReferencePrototype) -> "SpeakerCosine":
+    def with_prototype(self, prototype: ReferencePrototype) -> SpeakerCosine:
         """Bind a channel prototype for scoring while sharing the extractor."""
         scorer = SpeakerCosine(self._extractor)
         scorer._prototype = prototype
@@ -143,22 +148,26 @@ class SiSdr:
 
     intrusive: Literal[True] = True
 
-    def __init__(self, call: Callable | None = None) -> None:
-        """Resolve the optional functional runtime once, using CPU tensors."""
-        import torch
+    def __init__(self, call: Callable | None = None, *, device: str | torch.device = "cpu") -> None:
+        """Resolve the optional functional runtime and the scoring device once."""
+        try:
+            import torch
 
-        if call is None:
-            from torchmetrics.functional.audio import scale_invariant_signal_distortion_ratio
+            if call is None:
+                from torchmetrics.functional.audio import scale_invariant_signal_distortion_ratio
 
-            call = scale_invariant_signal_distortion_ratio
+                call = scale_invariant_signal_distortion_ratio
+        except (ImportError, OSError, RuntimeError) as exc:
+            raise RuntimeError(f"SI-SDR initialization failed. Install the eval extra: {exc}") from exc
         self._torch = torch
+        self._device = device
         self._call = call
         self.versions = {"torch": str(torch.__version__), "torchmetrics": version("torchmetrics")}
         dtype = "float32"
         self.parameters = {
             "zero_mean": True,
             "dtype": dtype,
-            "device": "cpu",
+            "device": str(device),
             "min_active_samples": OVERLAP_MIN_ACTIVE_SAMPLES,
             "epsilon": float(np.finfo(dtype).eps),
             "epsilon_placement": "projection_numerator_denominator_and_both_energy_sums",
@@ -173,14 +182,13 @@ class SiSdr:
             return MetricScore("undefined", reason="zero_energy_estimate")
         contiguous_reference = np.ascontiguousarray(reference, dtype=self.parameters["dtype"])
         contiguous_estimate = np.ascontiguousarray(estimate, dtype=self.parameters["dtype"])
-        device = self.parameters["device"]
-        target = self._torch.as_tensor(contiguous_reference, device=device)
-        prediction = self._torch.as_tensor(contiguous_estimate, device=device)
         try:
+            target = self._torch.as_tensor(contiguous_reference, device=self._device)
+            prediction = self._torch.as_tensor(contiguous_estimate, device=self._device)
             score = self._call(prediction, target, zero_mean=self.parameters["zero_mean"])
+            return finite_score(score)
         except RuntimeError as exc:
             return MetricScore("failed", reason=f"si_sdr_backend_error: {exc}")
-        return finite_score(score)
 
 
 class Stoi:

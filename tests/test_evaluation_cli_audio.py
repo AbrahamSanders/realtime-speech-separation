@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -37,6 +38,7 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Inject resources at their preflight boundary, exercising the rest of the CLI."""
     state = SimpleNamespace(
         loads=Counter(),
+        devices={},
         vad_calls=[],
         scores=[],
         metric_failure=False,
@@ -59,11 +61,12 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         backend_version = "test-vad"
         torch_version = "test-torch"
         model_digest = "test-model"
-        parameters = {"threshold": 0.5}
 
-        def __init__(self):
+        def __init__(self, *, device):
             """Track once-per-invocation model initialization."""
             state.loads["vad"] += 1
+            state.devices["vad"] = device
+            self.parameters = {"threshold": 0.5, "device": str(device)}
 
         def __call__(self, samples):
             """Map synthetic channel identifiers to independent speech intervals."""
@@ -80,7 +83,7 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             start, end = state.separated_timing.get(identifier, default)
             return (Interval(min(start, max(0, len(samples) - 3200)), min(end, len(samples))),)
 
-    def adapter_factory(family):
+    def adapter_factory(family, *, device=None):
         """Create deterministic functions with version/settings provenance."""
         state.loads[family] += 1
 
@@ -95,6 +98,8 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         score.intrusive = True
         score.parameters = {"test": True, "min_active_samples": UTTERANCE_MIN_ACTIVE_SAMPLES}
         if family == "si_sdr":
+            state.devices[family] = device
+            score.parameters["device"] = str(device)
             score.parameters["min_active_samples"] = OVERLAP_MIN_ACTIVE_SAMPLES
         score.parameters.update(state.metric_parameters.get(family, {}))
         if family == "visqol":
@@ -143,7 +148,7 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return np.array(vector, dtype=np.float64), "scored", None
 
     monkeypatch.setattr(pipeline, "SileroVad", Detector)
-    monkeypatch.setattr(pipeline, "SiSdr", lambda: adapter_factory("si_sdr"))
+    monkeypatch.setattr(pipeline, "SiSdr", lambda *, device: adapter_factory("si_sdr", device=device))
     monkeypatch.setattr(pipeline, "Stoi", lambda: adapter_factory("stoi"))
     monkeypatch.setattr(pipeline, "Pesq", lambda: adapter_factory("pesq"))
     monkeypatch.setattr(pipeline, "Visqol", lambda: adapter_factory("visqol"))
@@ -964,22 +969,105 @@ def test_empty_selection_and_permutation_rejection(tmp_path, core_runtime, caplo
 
     monkeypatch.setattr(pipeline, "WhisperAsr", unexpected_preflight)
     monkeypatch.setattr(pipeline, "DnsmosP808", unexpected_preflight)
+    monkeypatch.setitem(sys.modules, "torch", None)
     args = ["--input_dir", str(tmp_path)]
     assert main(args) == 0
-    assert main([*args, "--metrics", "dnsmos_p808"]) == 0
+    assert main([*args, "--gpu", "--metrics", "dnsmos_p808"]) == 0
     assert "No mixture audio files matched the selection" in caplog.text
 
     mixture = write_triple(tmp_path)
-    assert main([*args, "--input_filter", "nonexistent_dataset"]) == 0
+    assert main([*args, "--gpu", "--input_filter", "nonexistent_dataset"]) == 0
     mixture.with_name(f"{mixture.stem}_separated_config_with_suffix.wav").unlink()
     caplog.clear()
-    assert main(args) == 0
+    assert main([*args, "--gpu"]) == 0
     assert "No separated audio found beside 1 of 1 selected mixture" in caplog.text
     assert not core_runtime.loads
     assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
     with pytest.raises(SystemExit) as exc:
         main([*args, "--compute_permutation"])
     assert exc.value.code == 2
+
+
+@pytest.fixture
+def fake_cuda(monkeypatch):
+    """Expose device discovery without importing PyTorch or touching a GPU."""
+    device = MagicMock()
+    device.__str__.return_value = "cuda:0"
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=Mock(return_value=True)), device=Mock(return_value=device)
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    return torch
+
+
+def test_cli_cuda_propagates_device_and_reuses_only_its_own_results(tmp_path, core_runtime, fake_cuda) -> None:
+    """Both SI-SDR metrics share the resolved device and reports identify the mode."""
+    write_triple(tmp_path)
+    args = ["--input_dir", str(tmp_path), "--metrics", "si_sdri", "overlap_si_sdri", "stoi"]
+    assert main(args) == 0
+    fake_cuda.cuda.is_available.assert_not_called()
+    fake_cuda.device.assert_not_called()
+    assert core_runtime.devices == {"si_sdr": "cpu", "vad": "cpu"}
+
+    assert main([*args, "--gpu"]) == 0
+    fake_cuda.cuda.is_available.assert_called_once_with()
+    fake_cuda.device.assert_called_once_with("cuda:0")
+    assert core_runtime.devices["vad"] is core_runtime.devices["si_sdr"] is fake_cuda.device.return_value
+    assert core_runtime.loads == {"vad": 2, "si_sdr": 2, "stoi": 2}
+    cpu, cuda = sorted(results_in(tmp_path), key=lambda result: result.configuration.parameters["vad"]["device"])
+    assert cpu.configuration.parameters["si_sdr"]["device"] == "cpu"
+    assert cuda.configuration.parameters["vad"]["device"] == "cuda:0"
+    assert cuda.configuration.parameters["si_sdr"]["device"] == "cuda:0"
+    assert cuda.configuration.model_digests == cpu.configuration.model_digests
+    assert cuda.evaluation_id != cpu.evaluation_id
+    assert cuda.channels == cpu.channels
+
+    core_runtime.vad_calls.clear()
+    assert main([*args, "--gpu"]) == 0
+    assert not core_runtime.vad_calls
+    (summary,) = tmp_path.glob(f"summary_*_{cuda.evaluation_id}_*.json")
+    assert json.loads(summary.read_text())["recordings"]["reused"] == 1
+
+
+def test_cli_cuda_without_si_sdr_still_initializes_vad(tmp_path, core_runtime, fake_cuda) -> None:
+    """Selecting a CPU-only metric still places its shared VAD on CUDA."""
+    write_triple(tmp_path)
+    assert main(["--input_dir", str(tmp_path), "--metrics", "stoi", "--gpu"]) == 0
+    assert core_runtime.loads == {"vad": 1, "stoi": 1}
+    assert core_runtime.devices == {"vad": fake_cuda.device.return_value}
+
+
+def test_cli_cuda_unavailable_before_any_backends(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
+    """Fail before initializing any metric backend or writing reports."""
+    write_triple(tmp_path)
+    asr = Mock(side_effect=AssertionError("Unexpected model initialization"))
+    monkeypatch.setattr(pipeline, "WhisperAsr", asr)
+    fake_cuda.cuda.is_available.return_value = False
+    assert main(["--input_dir", str(tmp_path), "--gpu"]) == 1
+    fake_cuda.device.assert_not_called()
+    assert not core_runtime.loads
+    assert "--gpu requires CUDA-enabled PyTorch and a visible NVIDIA GPU" in caplog.text
+    assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
+
+
+def test_cli_cuda_rejects_pending_metric_backends(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
+    """An explicit GPU request reports any selected backend pending CUDA support."""
+    write_triple(tmp_path)
+    asr = Mock(side_effect=AssertionError("Unexpected model initialization"))
+    monkeypatch.setattr(pipeline, "WhisperAsr", asr)
+    assert main(["--input_dir", str(tmp_path), "--gpu"]) == 1
+    assert not core_runtime.loads
+    assert "CUDA support is pending for dnsmos_p808, speaker_cosine, ter" in caplog.text
+    assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
+
+
+def test_cli_cuda_rejects_failed_vad_preflight(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
+    """Report a Silero CUDA initialization failure before writing reports."""
+    write_triple(tmp_path)
+    monkeypatch.setattr(pipeline, "SileroVad", Mock(side_effect=VadBackendError("kernel failure")))
+    assert main(["--input_dir", str(tmp_path), "--metrics", "activity", "--gpu"]) == 1
+    assert "Silero VAD CUDA initialization failed: kernel failure" in caplog.text
+    assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
 
 
 def test_short_recording_is_invalid_before_vad(tmp_path, core_runtime) -> None:

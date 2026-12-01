@@ -1,11 +1,15 @@
-"""Evaluate selected triples with shared CPU resources and mixture-local reuse."""
+"""Evaluate selected triples with shared resources and mixture-local reuse."""
+
+from __future__ import annotations
 
 import logging
 import os
 from collections.abc import Sequence
 from dataclasses import replace
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError, WhisperAsr
 from .audio import MIN_RECORDING_SECONDS, AudioTriple, load_audio_triple
@@ -45,8 +49,13 @@ from .vad import (
     prepare_separation,
 )
 
+if TYPE_CHECKING:
+    import torch
+
 logger = logging.getLogger(__name__)
 CORE_METRICS: tuple[Metric, ...] = ("si_sdri", "overlap_si_sdri", "activity", "stoi", "stoii")
+_PENDING_CUDA_METRICS = {"dnsmos_p808", "speaker_cosine", "ter"}
+_CUDA_SETUP = "Install a CUDA build of PyTorch and check the NVIDIA driver and CUDA_VISIBLE_DEVICES."
 METRIC_FAMILIES = {
     "si_sdri": "si_sdr",
     "overlap_si_sdri": "si_sdr",
@@ -62,6 +71,20 @@ IntervalAdapter = SiSdr | Stoi | Pesq | Visqol | DnsmosP808 | SpeakerCosine
 
 class EvaluationUnavailableError(RuntimeError):
     """A selected metric family, package, or model is unavailable before processing."""
+
+
+def _cuda_device() -> torch.device:
+    """Resolve the first visible CUDA device and report an unavailable PyTorch runtime."""
+    error = f"--gpu requires CUDA-enabled PyTorch and a visible NVIDIA GPU. {_CUDA_SETUP}"
+    try:
+        import torch
+
+        available = torch.cuda.is_available()
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise EvaluationUnavailableError(f"{error} {exc}") from exc
+    if not available:
+        raise EvaluationUnavailableError(error)
+    return torch.device("cuda:0")
 
 
 def _resolve_metrics(names: Sequence[str]) -> tuple[Metric, ...]:
@@ -85,12 +108,22 @@ def create_pipeline(
     input_dir: Path,
     metrics: Sequence[str],
     *,
+    gpu: bool = False,
     speaker_model_path: Path | None = None,
     asr_model_name: str = DEFAULT_ASR_MODEL_NAME,
     asr_language: str | None = None,
-) -> "EvaluationPipeline":
-    """Preflight selected adapters and their required model assets before processing."""
+) -> EvaluationPipeline:
+    """Resolve the device and preflight selected adapters and model assets before processing."""
     metrics = _resolve_metrics(metrics)
+    device: str | torch.device = "cpu"
+    if gpu:
+        device = _cuda_device()
+        pending_metrics = _PENDING_CUDA_METRICS.intersection(metrics)
+        if pending_metrics:
+            pending = ", ".join(sorted(pending_metrics))
+            raise EvaluationUnavailableError(
+                f"CUDA support is pending for {pending}. Use CPU mode for these metrics, or use --gpu with --metrics core."
+            )
     adapters: dict[str, IntervalAdapter] = {}
     speaker_extractor = None
     asr_adapter = None
@@ -105,13 +138,26 @@ def create_pipeline(
             speaker_extractor = WeSpeaker(model_path)
             adapters["speaker_cosine"] = SpeakerCosine(speaker_extractor)
         families = {METRIC_FAMILIES[name] for name in metrics if name in METRIC_FAMILIES}
-        factories = {"si_sdr": SiSdr, "stoi": Stoi, "pesq": Pesq, "visqol": Visqol, "dnsmos_p808": DnsmosP808}
+        factories = {
+            "si_sdr": partial(SiSdr, device=device),
+            "stoi": Stoi,
+            "pesq": Pesq,
+            "visqol": Visqol,
+            "dnsmos_p808": DnsmosP808,
+        }
         for family in sorted(families - adapters.keys()):
             adapter = factories[family]()
             if "min_active_samples" not in getattr(adapter, "parameters", {}):
                 raise RuntimeError(f"{family} adapter must declare min_active_samples")
             adapters[family] = adapter
-        detector = SileroVad()
+        try:
+            detector = SileroVad(device=device)
+        except (ImportError, OSError, RuntimeError) as exc:
+            if gpu:
+                raise RuntimeError(
+                    f"Silero VAD CUDA initialization failed: {exc}. Install the eval extra. {_CUDA_SETUP}"
+                ) from exc
+            raise
     except (ImportError, OSError, RuntimeError) as exc:
         raise EvaluationUnavailableError(f"Evaluation backend preflight failed: {exc}") from exc
     versions = {"numpy": version("numpy"), "librosa": version("librosa"), "soundfile": version("soundfile")}

@@ -140,13 +140,18 @@ to the specific inference configuration used. This ensures reproducibility and t
 ## Evaluation Pipeline
 
 The `rtss.eval` CLI discovers aligned mixture, reference, and separated triples
-and groups results by inference hash. The CPU pipeline uses the selected metric
+and groups results by inference hash. The pipeline uses the selected metric
 backends and shares reference VAD, baselines, speaker prototypes, and transcripts
 across inference variants of each mixture. Reporting writes per-separation JSONs
 and pools the selected results into JSON and recording CSV reports.
 [CLI](../src/realtime_speech_separation/eval_cli.py) ·
 [Pipeline](../src/realtime_speech_separation/evaluation/pipeline.py) ·
 [Reporting](../src/realtime_speech_separation/evaluation/reporting.py)
+
+Evaluation defaults to CPU. With `--gpu`, Stage 1 runs Silero VAD and the shared
+SI-SDR adapter on the first visible CUDA device. Their device settings are part
+of the report configuration and evaluation ID.
+[Stage 1 details](plans/eval_gpu.md#stage-1--add-the-cli-flag-and-place-the-pytorch-workloads)
 
 See the evaluation protocol for metric definitions and aggregation rules, and the
 README for setup, metric selection, and report formats.

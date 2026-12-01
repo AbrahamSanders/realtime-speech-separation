@@ -88,6 +88,7 @@ def run_eval(args: argparse.Namespace) -> bool:
     pipeline = create_pipeline(
         input_dir,
         args.metrics,
+        gpu=args.gpu,
         speaker_model_path=args.speaker_model_path,
         asr_model_name=args.asr_model_name,
         asr_language=args.asr_language,
@@ -165,6 +166,11 @@ def main(argv: list[str] | None = None) -> int:
         default=["all"],
         choices=["all", "core", *ALL_METRICS],
         help="Metric selection (default: all). Use core for a partial protocol evaluation.",
+    )
+    input_group.add_argument(
+        "--gpu",
+        action="store_true",
+        help="Run Silero VAD and SI-SDR on the first visible CUDA device. Use with core or supported metric subsets.",
     )
     input_group.add_argument(
         "--speaker_model_path",

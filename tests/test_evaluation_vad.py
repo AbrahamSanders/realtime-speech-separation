@@ -1,5 +1,6 @@
 """Offline VAD timing boundaries and resource reuse with an injected Silero runtime."""
 
+import os
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -149,9 +150,10 @@ def fake_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
 
         dirty = True
 
-        def cpu(self) -> "Model":
-            """Record explicit CPU selection."""
-            state.cpu = True
+        def to(self, device: str) -> "Model":
+            """Record model placement for comparison with the waveform."""
+            self.device = device
+            state.device = device
             return self
 
         def eval(self) -> "Model":
@@ -170,11 +172,12 @@ def fake_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
         state.loads += 1
         return Model()
 
-    def get_speech_timestamps(samples: np.ndarray, model: Model, **kwargs: object) -> list[dict[str, int]]:
+    def get_speech_timestamps(waveform: SimpleNamespace, model: Model, **kwargs: object) -> list[dict[str, int]]:
         """Check independent state, protocol settings, and untouched full channels."""
+        assert waveform.device == model.device
+        samples = waveform.samples
         model.reset_states()
         assert not model.dirty
-        assert samples.shape == (16000,)
         assert samples.dtype == np.float32
         assert samples.flags.c_contiguous
         assert kwargs == {
@@ -187,6 +190,11 @@ def fake_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
             "return_seconds": False,
         }
         model.dirty = True
+        if samples.size == 513:
+            assert waveform.device == "cuda:0"
+            assert not samples.any()
+            return []
+        assert samples.shape == (16000,)
         marker = int(samples[0])
         state.calls.append(marker)
         if state.error:
@@ -197,7 +205,7 @@ def fake_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
         sys.modules,
         "torch",
         SimpleNamespace(
-            from_numpy=lambda samples: samples,
+            as_tensor=lambda samples, *, device: SimpleNamespace(samples=samples, device=device),
             __version__="test-torch",
         ),
     )
@@ -225,7 +233,7 @@ def test_silero_channel_calls_state_reset_and_reference_reuse(fake_silero: Simpl
     assert fake_silero.loads == 1
     assert fake_silero.calls == [1, 2, 3, 4, 5, 1, 2]
     assert fake_silero.resets == 7
-    assert fake_silero.cpu and fake_silero.eval
+    assert fake_silero.device == "cpu" and fake_silero.eval
     assert detector.backend_version == "6.2.1"
     assert detector.torch_version == "test-torch"
     assert detector.model_digest == sha256(b"packaged-vad-model").hexdigest()
@@ -244,6 +252,36 @@ def test_silero_channel_calls_state_reset_and_reference_reuse(fake_silero: Simpl
     assert target_only["R"].activity.status == "unavailable"
     assert target_only["R"].activity.reason == "missing_output_channel"
     assert original.overlap == ()
+
+
+def test_silero_places_model_and_full_channel_on_cuda(fake_silero: SimpleNamespace) -> None:
+    """Use matching devices through preflight and the normal timestamp call."""
+    detector = vad.SileroVad(device="cuda:0")
+    assert fake_silero.resets == 1
+    assert detector(np.full(16000, 1, dtype=np.float32)) == (Interval(0, 8000),)
+    assert fake_silero.device == detector.parameters["device"] == "cuda:0"
+    assert fake_silero.resets == 2
+
+
+@pytest.mark.metric_backend
+@pytest.mark.skipif(os.environ.get("RTSS_TEST_EVAL_CUDA") != "1", reason="requires CUDA-enabled evaluation runtimes")
+def test_real_silero_cuda_across_channels_and_partial_windows() -> None:
+    """Compare full-channel timestamps across resets, including a padded last window."""
+    import torch
+
+    device = torch.device("cuda:0")
+    cpu = vad.SileroVad()
+    cuda = vad.SileroVad(device=device)
+    assert next(cuda._model.parameters()).device == device
+    rng = np.random.default_rng(42)
+    first = rng.normal(scale=0.05, size=16017).astype(np.float32)
+    second = rng.normal(scale=0.1, size=17113).astype(np.float32)
+    silence = np.zeros_like(first)
+    expected = cpu(first)
+    assert cuda(first) == expected
+    assert cuda(second) == cpu(second)
+    assert cuda(silence) == cpu(silence) == ()
+    assert cuda(first) == expected
 
 
 @pytest.mark.parametrize("exception_type", [RuntimeError, TypeError])

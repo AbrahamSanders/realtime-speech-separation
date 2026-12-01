@@ -1,5 +1,6 @@
 """Evaluation discovery uses filenames and local case-insensitive filters."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -80,12 +81,15 @@ def test_invalid_inference_suffix(name: str) -> None:
         get_inference_hash("call.wav", name)
 
 
-def test_cli_help_without_optional_runtime_stacks(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_help_without_optional_runtime_stacks(capsys: pytest.CaptureFixture[str], monkeypatch) -> None:
     """Help can describe triples before importing optional runtime backends."""
+    monkeypatch.setitem(sys.modules, "torch", None)
     with pytest.raises(SystemExit) as exc:
-        main(["--help"])
+        main(["--gpu", "--help"])
     assert exc.value.code == 0
-    assert "mixture/reference/separated triples" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "mixture/reference/separated triples" in output
+    assert "--gpu" in output
 
 
 def test_cli_rejects_nonprotocol_sample_rate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

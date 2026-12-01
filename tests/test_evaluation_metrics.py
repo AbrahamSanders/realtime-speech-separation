@@ -22,6 +22,7 @@ import pytest
 from realtime_speech_separation.evaluation import metrics, model_cache
 from realtime_speech_separation.evaluation.pipeline import _interval_result
 from realtime_speech_separation.evaluation.types import Interval
+from realtime_speech_separation.evaluation.vad import overlap_regions, utterance_regions
 
 
 @pytest.fixture
@@ -58,6 +59,22 @@ def test_si_sdr_argument_order_dtype_and_zero_mean(fake_runtime: None) -> None:
     adapter.parameters["zero_mean"] = False
     adapter(reference, estimate)
     assert call.call_args.kwargs == {"zero_mean": False}
+
+
+def test_si_sdr_places_both_tensors_on_the_resolved_device(fake_runtime: None, monkeypatch) -> None:
+    """Both waveforms reach TorchMetrics on the same device as float32 tensors."""
+    device = "cuda:0"
+    tensor = Mock(side_effect=lambda samples, *, device: samples)
+    monkeypatch.setattr(sys.modules["torch"], "as_tensor", tensor)
+    call = Mock(return_value=np.float32(6))
+    adapter = metrics.SiSdr(call, device=device)
+    reference = np.arange(8, dtype=np.float64)
+    estimate = reference[::-1]
+    assert adapter(reference, estimate) == metrics.MetricScore("scored", 6.0)
+    assert adapter.parameters["device"] == device
+    assert [conversion.kwargs["device"] for conversion in tensor.call_args_list] == [device, device]
+    prediction, target = call.call_args.args
+    assert prediction.dtype == target.dtype == np.float32
 
 
 @pytest.mark.parametrize("constant", [0, 0.1, -2])
@@ -531,6 +548,39 @@ def test_real_si_sdr_mixture_as_estimate_has_zero_improvement() -> None:
     result = _interval_result(Interval(0, 16000), "reference_utterance", output, baseline)
     assert result.status == "scored"
     assert result.value == 0
+
+
+@pytest.mark.metric_backend
+@pytest.mark.skipif(os.environ.get("RTSS_TEST_EVAL_CUDA") != "1", reason="requires CUDA-enabled evaluation runtimes")
+def test_real_si_sdr_cuda_matches_cpu_on_eligible_utterance_and_overlap() -> None:
+    """Compare baseline, output, and improvement on fixed eligible audio slices."""
+    import torch
+
+    rng = np.random.default_rng(42)
+    reference = rng.normal(size=16000).astype(np.float32)
+    residual = rng.normal(size=16000).astype(np.float32)
+    mixture = reference + residual
+    separated = reference + 0.2 * residual
+    target_activity = (Interval(1000, 11000),)
+    residual_activity = (Interval(7000, 15000),)
+    (utterance,) = utterance_regions(target_activity)
+    (overlap,) = overlap_regions(target_activity, residual_activity, reference.size)
+    cpu = metrics.SiSdr()
+    cuda = metrics.SiSdr(device=torch.device("cuda:0"))
+
+    for region, source in ((utterance, "reference_utterance"), (overlap, "reference_overlap")):
+        bounds = region.interval
+        samples = slice(bounds.start, bounds.end)
+        cpu_baseline = cpu(reference[samples], mixture[samples])
+        cpu_output = cpu(reference[samples], separated[samples])
+        cuda_baseline = cuda(reference[samples], mixture[samples])
+        cuda_output = cuda(reference[samples], separated[samples])
+        expected = _interval_result(bounds, source, cpu_output, cpu_baseline)
+        observed = _interval_result(bounds, source, cuda_output, cuda_baseline)
+        assert observed.status == expected.status == "scored"
+        assert observed.input_score == pytest.approx(expected.input_score, abs=1e-4)
+        assert observed.output_score == pytest.approx(expected.output_score, abs=1e-4)
+        assert observed.value == pytest.approx(expected.value, abs=1e-4)
 
 
 @pytest.mark.metric_backend

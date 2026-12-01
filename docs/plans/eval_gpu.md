@@ -71,6 +71,45 @@ selections, device propagation, and metric selection. Add opt-in checks for
 Silero across consecutive channels, silence, and a partial final frame, and
 SI-SDR parity on fixed audio with eligible utterance and overlap intervals.
 
+**Implementation notes**
+
+- Stage 1 supports `rtss.eval --input_dir eval_inputs --metrics core --gpu` and
+  custom selections of the core metrics, PESQ, and ViSQOL. The explicit CUDA request
+  treats DNSMOS, WeSpeaker, and TER as unavailable until their CUDA adapters
+  are implemented. Any selection containing one of them, including `all`, fails
+  before model initialization. PESQ, STOI, ViSQOL, and speech activity counts
+  use their CPU implementations.
+- CUDA preflight runs Silero's timestamp helper on 513 silent samples to verify
+  CUDA execution through a full 512-sample window and a partial window. The
+  packaged Silero 6.2.1 JIT model handles recurrent state placement after the
+  helper resets each channel. Scoring uses the existing thresholds and padding.
+- VAD and SI-SDR settings record `cpu` or `cuda:0` for evaluation identities.
+  CPU reports retain their existing identities when versions and model bytes
+  match.
+- Run the opt-in backend tests with the selected GPU exposed as `cuda:0`.
+
+  ```bash
+  RTSS_TEST_EVAL_CUDA=1 python -m pytest -k 'real_silero_cuda or real_si_sdr_cuda'
+  ```
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and pytest passed in `audio`
+on Python 3.12.13 (275 passed, 10 skipped). Both opt-in CUDA checks passed
+with PyTorch 2.13.0+cu130, TorchMetrics 1.8.2, and Silero 6.2.1 on an H200 NVL
+exposed as `cuda:0` through `CUDA_VISIBLE_DEVICES=1`.
+With CUDA visibility disabled, the CLI exited with status 1 before writing reports.
+
+A `core` smoke test used temporary copies of the dev-set triple for
+`CallHome_jpn/2234/target_channel_1/100.wav`. CPU and CUDA runs produced separate
+reports with the same model digest. A repeated CUDA run reused its result. On
+this triple, CUDA VAD included one additional 64 ms interval at the end of the
+residual reference, adding one activity false negative. The eligible SI-SDRi
+and overlap SI-SDRi intervals matched, and their improvements differed by at
+most 0.000005 dB. STOI and STOI improvement matched exactly. For the 60-second
+target reference, the median of five warmed VAD calls was 0.318 s on CPU and
+0.292 s on CUDA, including the timestamp helper's per-window scalar reads.
+
 ### Stage 2 — Enable CUDA sessions for DNSMOS and WeSpeaker
 
 - Keep one `.[eval]` extra and move its `onnxruntime` dependency to

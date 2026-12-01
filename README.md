@@ -115,10 +115,12 @@ runs the full protocol. Metric subsets are marked as partial evaluations.
 [Evaluation protocol](docs/evaluation-protocol.md)
 
 Evaluation uses the supplied mixture, reference, and separated audio and packaged
-Silero VAD on CPU. Enrollment and dataset metadata are unnecessary. Channels keep
-their target/residual assignment; target-only output is supported. Evaluation
-resamples the audio to 16 kHz. The three files must already be aligned and
-must have equal lengths of at least one second after resampling.
+Silero VAD. Evaluation runs on CPU by default. Enrollment and dataset metadata
+are unnecessary. Channels keep their target/residual assignment, and evaluation
+supports target-only output. Evaluation resamples the audio to 16 kHz. The three
+files must already be aligned and must have equal lengths of at least one second
+after resampling.
+[CUDA for Silero VAD and SI-SDR](docs/plans/eval_gpu.md#stage-1--add-the-cli-flag-and-place-the-pytorch-workloads)
 
 #### Reports and dataset selections
 
@@ -148,7 +150,7 @@ intervals carry explicit reasons. Use the pooled summary for corpus scores.
 
 #### CPU cost and parallelism
 
-Evaluation processes mixtures sequentially on CPU. Full runs add native
+Evaluation processes mixtures sequentially. Full CPU runs add native
 utterance scoring, ONNX quality and speaker models, and full-channel Whisper
 transcription for each available reference/output channel pair. Use `core` or an
 individual metric to keep development runs small.

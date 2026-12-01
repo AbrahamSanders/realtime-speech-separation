@@ -5,19 +5,24 @@ explicitly separate so callers can reuse it across one mixture's separations.
 Only constructing SileroVad imports the optional VAD runtime.
 """
 
+from __future__ import annotations
+
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
 from importlib.resources import files
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .audio import EVALUATION_SAMPLE_RATE
 from .types import ActivityCounts, ActivityResult, Channel, ChannelResult, Interval, SpeechRegion
+
+if TYPE_CHECKING:
+    import torch
 
 MERGE_GAP_SAMPLES = int(1.0 * EVALUATION_SAMPLE_RATE)
 UTTERANCE_MIN_ACTIVE_SAMPLES = int(0.5 * EVALUATION_SAMPLE_RATE)
@@ -48,7 +53,7 @@ class SpeechDetector(Protocol):
 
 
 class SileroVad:
-    """One reusable CPU Silero JIT model, with independent state on every call.
+    """One reusable Silero JIT model, with independent state on every call.
 
     Construction requires the eval extra and reads the installed package's model
     without downloading assets. Silero's timestamp function handles state reset
@@ -58,8 +63,8 @@ class SileroVad:
     configuration identity. This adapter does not configure runtime threads.
     """
 
-    def __init__(self) -> None:
-        """Load and fingerprint the packaged model once, keeping imports lazy."""
+    def __init__(self, *, device: str | torch.device = "cpu") -> None:
+        """Load, fingerprint, and place the packaged model, keeping imports lazy."""
         import torch
         from silero_vad import get_speech_timestamps, load_silero_vad
 
@@ -69,19 +74,26 @@ class SileroVad:
         model_bytes = model_path.read_bytes()
         self.model_digest = sha256(model_bytes).hexdigest()
         self._torch = torch
+        self._device = device
         self._timestamps = get_speech_timestamps
-        self._model = load_silero_vad(onnx=False).cpu().eval()
+        model = load_silero_vad(onnx=False)
+        model.to(device)
+        self._model = model.eval()
+        if str(device).startswith("cuda"):
+            # At 16 kHz, 513 samples exercise recurrence and padding of a 512-sample window.
+            probe = np.zeros(513, dtype=np.float32)
+            self(probe)
 
     @property
     def parameters(self) -> dict[str, object]:
         """Return resolved explicit timestamp and execution settings for provenance."""
-        return {**_SILERO_PARAMETERS, "model": "silero_vad.jit", "device": "cpu"}
+        return {**_SILERO_PARAMETERS, "model": "silero_vad.jit", "device": str(self._device)}
 
     def __call__(self, samples: NDArray[np.float32]) -> tuple[Interval, ...]:
         """Use Silero's full-channel timestamps directly as raw sample intervals."""
         contiguous_samples = np.ascontiguousarray(samples)
-        waveform = self._torch.from_numpy(contiguous_samples)
         try:
+            waveform = self._torch.as_tensor(contiguous_samples, device=self._device)
             timestamps = self._timestamps(waveform, self._model, **_SILERO_PARAMETERS)
         except RuntimeError as exc:
             raise VadBackendError(str(exc)) from exc
