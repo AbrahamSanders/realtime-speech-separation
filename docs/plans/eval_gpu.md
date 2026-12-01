@@ -1,5 +1,8 @@
 # Optional GPU support for the evaluation CLI implementation plan
 
+Stage 1 is implemented, verified, and reviewed. Resume with
+[Stage 2 — Enable CUDA sessions for DNSMOS and WeSpeaker](#stage-2--enable-cuda-sessions-for-dnsmos-and-wespeaker).
+
 ## Objective and scope
 
 Add an opt-in `--gpu` flag to [`rtss.eval`](../../src/realtime_speech_separation/eval_cli.py).
