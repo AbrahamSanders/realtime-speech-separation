@@ -1,7 +1,7 @@
 # Optional GPU support for the evaluation CLI implementation plan
 
-Stages 1 through 3 are implemented. Resume with
-[Stage 4 — Verify reports and document the workflow](#stage-4--verify-reports-and-document-the-workflow).
+Stages 1 through 4 are implemented. See the
+[Stage 4 validation results](#stage-4--verify-reports-and-document-the-workflow).
 
 ## Objective and scope
 
@@ -338,6 +338,72 @@ and reused their own reports on repeat runs.
   verified managed CPU and CUDA install commands, the CUDA host requirements,
   environment-controlled GPU selection, and the components that run on CPU
   in a CUDA evaluation.
+
+**Implementation notes**
+
+- Stage 4 uses the `EvaluationConfig` settings already produced by backend
+  preflight in Stages 1 through 3. The full CLI regression test covers CUDA
+  device and provider settings, the Whisper context, reuse when GPU visibility
+  is expressed differently, and `--overwrite` scoped to the CUDA evaluation ID.
+- The smoke comparison uses the same prepared 60-second dev-set triple as the
+  earlier stages, `CallHome_jpn/2234/target_channel_1/100.wav`, with cached models
+  and each mode's managed install. For intervals with matching sample bounds,
+  the smoke test uses absolute tolerances of 0.001 dB for SI-SDR improvements
+  and their components, 0.001 MOS for DNSMOS, and 0.001 for speaker cosine. It
+  checks STOI, PESQ, and ViSQOL for exact equality on those intervals and
+  compares VAD boundaries, coverage, and Whisper output directly. The
+  tolerances apply to this smoke test.
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and pytest passed in `audio`
+(295 passed, 12 skipped). Both fresh managed environments passed
+`python -m pip check` on Python 3.12.16. The CUDA setup started with an
+empty pip cache, installed PESQ 0.0.4 from conda-forge and the speequal
+3.3.3.post1 wheel, and built pywhispercpp 1.5.1 with the CUDA 13.5 toolkit. The
+evaluation used PyTorch 2.15.0+cu132, TorchMetrics 1.9.0, ONNX Runtime 1.32.0,
+and Silero VAD 6.3.
+
+The default protocol and `core` each completed on CPU and on an H200 NVL with
+driver 610.43.02. Only physical GPU 1 was visible to CUDA, as `cuda:0`. Four
+opt-in tests verified Silero and SI-SDR on CUDA, kernels on all three ONNX
+sessions with provider device ID `0`, and Whisper flash attention on `CUDA0`.
+The filtered smoke runs produced coexisting result JSON, summary JSON, and CSV
+files for all four configurations. Model digests matched between CPU and CUDA
+for each metric selection. Each rerun reused its result. CUDA reused the same
+result when visibility changed from GPU UUID to index. The CUDA `--overwrite`
+runs left the CPU reports byte-for-byte identical. With the GPU hidden, the
+managed CUDA environment also reused the full CPU result from the managed CPU
+environment.
+
+VAD boundaries and activity counts matched in both modes. Each mode scored
+three utterance intervals and four overlap intervals for SI-SDRi, and three
+intervals each for STOI, STOI improvement, PESQ, and ViSQOL when selected.
+DNSMOS and speaker cosine each scored three residual intervals and had three
+ineligible target intervals in both modes. The largest absolute differences
+were 0.0000024 dB across the SI-SDR values and improvements, 0.000052 MOS for
+DNSMOS, and 0.000079 for speaker cosine. STOI, STOI improvement, PESQ, and
+ViSQOL matched exactly.
+
+Whisper detected Japanese in both reference channels in both modes. The target
+output and residual reference transcripts matched. The target reference and
+residual output transcripts differed, with stretches of repeated characters in
+the decoded text.
+
+| Channel and device | Deletions | Insertions | Substitutions | Reference characters |
+| --- | ---: | ---: | ---: | ---: |
+| Target CPU | 275 | 0 | 10 | 294 |
+| Target CUDA | 413 | 0 | 11 | 432 |
+| Residual CPU | 14 | 302 | 34 | 121 |
+| Residual CUDA | 9 | 439 | 27 | 121 |
+
+Wall times include preflight, scoring or reuse, and report writing. The full
+CUDA run peaked at 4,174 MiB of process VRAM sampled at 50 ms intervals.
+
+| Metric selection | CPU | CUDA | CPU reuse | CUDA reuse |
+| --- | ---: | ---: | ---: | ---: |
+| Default full protocol | 179.48 s | 14.07 s | 3.51 s | 3.71 s |
+| `core` | 3.79 s | 5.25 s | 1.72 s | 2.18 s |
 
 ## Validation during implementation
 

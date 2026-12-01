@@ -70,14 +70,15 @@ rtss.eval --input_dir eval_inputs
 
 #### NVIDIA GPU
 
-The GPU setup requires an NVIDIA driver compatible with CUDA 13. It installs
-the CUDA toolkit and a C++ compiler in the Conda environment, builds a CUDA
-Whisper wheel, and then installs the evaluation dependencies. The order lets
-the eval extra reuse the CUDA wheel. The build targets the visible GPU
-architecture by default.
+The GPU setup requires a CUDA 13-compatible NVIDIA GPU and host driver.
+The setup installs the toolkit and a C++ compiler in the Conda environment,
+builds a CUDA Whisper wheel, and then installs the evaluation dependencies.
+The build targets the visible GPU architecture by default. Set
+`CUDA_VISIBLE_DEVICES` before setup and evaluation to select a GPU by index or
+UUID. [NVIDIA driver compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
 
 ```bash
-bash scripts/setup_eval.sh gpu
+CUDA_VISIBLE_DEVICES=0 bash scripts/setup_eval.sh gpu
 conda activate rtss-eval-gpu
 CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
 ```
@@ -144,16 +145,19 @@ supports target-only output. Evaluation resamples the audio to 16 kHz. The three
 files must already be aligned and must have equal lengths of at least one second
 after resampling.
 
-Use `--gpu` to run Silero VAD, SI-SDR, DNSMOS, WeSpeaker, and Whisper on the
-first visible CUDA device when selected. The default metric selection requires a
-CUDA build of pywhispercpp for TER. Set `CUDA_VISIBLE_DEVICES` to choose which
-GPU the process sees first.
+Use `--gpu` to run Silero VAD, SI-SDR, DNSMOS, WeSpeaker, and Whisper on
+`cuda:0`, the first CUDA device visible to the process. The default metric
+selection needs a CUDA build of pywhispercpp for TER. Audio loading and
+resampling, interval bookkeeping, DNSMOS and WeSpeaker feature extraction,
+speech activity counts, STOI and STOI improvement, PESQ, ViSQOL, TER edit
+counts, and reporting run on CPU. Whisper transcripts and TER can differ
+between CPU and CUDA.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
 ```
 
-[Managed NVIDIA GPU install](#nvidia-gpu)
+[Managed NVIDIA GPU install](#nvidia-gpu) · [CPU and CUDA validation](docs/plans/eval_gpu.md#stage-4--verify-reports-and-document-the-workflow)
 
 #### Reports and dataset selections
 
@@ -164,9 +168,13 @@ CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
 | Recording CSV | In `input_dir`, `metrics_<inference_hash>_<evaluation_id>_<selection_id>.csv` | One row per separation with T/R statuses, means, counts, and coverage. Blank scores indicate an unavailable value. |
 
 The evaluation ID covers the package version, resolved metrics and settings,
-backend versions, and model digests. The selection ID is `all` for an unfiltered
-run or a digest of the case-insensitive filter terms. Run on the full set first,
-then use the same settings with `--input_filter CallFriend_eng_s` or
+backend versions, and model digests. CPU and CUDA reports have separate IDs and
+coexist. CUDA IDs use logical settings such as `cuda:0` and the active ONNX
+provider, so exposing the same GPU by index or UUID gives the same ID for the
+same evaluation configuration. `--overwrite` recomputes results for the current
+evaluation ID. The selection ID is `all` for an unfiltered run or a digest of
+the case-insensitive filter terms. Run on the full set first, then use the same
+settings with `--input_filter CallFriend_eng_s` or
 `--input_filter amicorpus_one_vs_all` for separate dataset reports. Each report
 includes only separations reached by its selection, and the files coexist.
 Multiple filter terms match if any term occurs in the mixture path.

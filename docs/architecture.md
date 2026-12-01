@@ -150,13 +150,24 @@ and pools the selected results into JSON and recording CSV reports.
 [Pipeline](../src/realtime_speech_separation/evaluation/pipeline.py) ·
 [Reporting](../src/realtime_speech_separation/evaluation/reporting.py)
 
+The managed installs use Conda with conda-forge on Linux x86-64 with glibc 2.39
+or newer. Run `bash scripts/setup_eval.sh cpu` for CPU evaluation or
+`bash scripts/setup_eval.sh gpu` on a host with a CUDA 13-compatible NVIDIA GPU
+and driver. [Managed install and activation](../README.md#managed-install-for-full-evaluation)
+
 Evaluation defaults to CPU. With `--gpu`, Silero VAD, the shared SI-SDR adapter,
-DNSMOS, WeSpeaker, and Whisper use the first visible CUDA device when selected.
-DNSMOS mel features, WeSpeaker filterbanks, and TER edit counts are computed on
-CPU. Whisper uses a CUDA build of pywhispercpp with flash attention enabled.
-The verified ONNX provider, CUDA device settings, and Whisper context options
-are part of the report configuration and evaluation ID.
-[Managed NVIDIA GPU install](../README.md#nvidia-gpu)
+DNSMOS, WeSpeaker, and Whisper use `cuda:0`, the first visible CUDA device.
+Set `CUDA_VISIBLE_DEVICES` to choose which GPU appears there. Whisper uses a
+CUDA build of pywhispercpp with flash attention enabled. ONNX Runtime and
+Whisper may place individual operations on CPU. Audio loading and resampling,
+interval bookkeeping, DNSMOS mel features, WeSpeaker filterbanks, STOI and STOI
+improvement, PESQ, ViSQOL, speech activity counts, TER edit counts, and
+reporting run on CPU.
+
+The pipeline collects logical device settings, verified ONNX providers, and
+Whisper context options in `EvaluationConfig` after backend preflight. CPU and
+CUDA evaluations use separate report IDs. Both modes use the same reuse checks,
+and `--overwrite` recomputes results for the current evaluation ID.
 
 See the evaluation protocol for metric definitions and aggregation rules, and the
 README for setup, metric selection, and report formats.

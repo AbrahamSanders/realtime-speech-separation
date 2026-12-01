@@ -71,11 +71,29 @@ Consult the README for backend setup, offline use, and CPU thread controls.
 [Evaluation CLI](../../../README.md#evaluation-cli) ·
 [CPU cost and parallelism](../../../README.md#cpu-cost-and-parallelism)
 
+Evaluation defaults to CPU. For CUDA evaluation, run `nvidia-smi` and choose
+the least busy GPU following the repository's GPU etiquette. Set
+`CUDA_VISIBLE_DEVICES` to that GPU's index or UUID. `--gpu` uses the first
+visible device as `cuda:0`. This example assumes GPU 1 is available.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 rtss.eval --input_dir=eval_inputs --metrics core --gpu
+```
+
+The full protocol includes TER, which requires a CUDA build of pywhispercpp
+when using `--gpu`. Follow the managed CUDA setup for the full evaluation.
+[GPU etiquette](../../../AGENTS.md#gpu-etiquette) ·
+[Managed NVIDIA GPU install](../../../README.md#nvidia-gpu)
+
 Use `--input_filter` to constrain processing and reports, including reused results.
 For development smoke tests, first copy triples to a temporary directory, then
-use `--input_filter` and `--overwrite` there. `--overwrite` recomputes results;
-otherwise reuse requires matching source hashes and evaluation configuration,
-structural compatibility, and no VAD, metric, speaker, or ASR backend failure.
+use `--input_filter` and `--overwrite` there. CPU and CUDA results have separate
+evaluation IDs. CUDA IDs use the logical device and backend settings, so a
+different physical GPU can reuse a compatible result with the same evaluation
+configuration. Use `--overwrite` to score again on the selected GPU under the
+current evaluation ID. Reuse requires matching source hashes and evaluation
+configuration, structural compatibility, and no VAD, metric, speaker, or ASR
+backend failure.
 Undefined scores and ineligible intervals remain reusable. Summaries are rebuilt
 for the current selection. An empty selection succeeds before model preflight.
 Nonzero exit status indicates invalid triples, configuration errors, file I/O

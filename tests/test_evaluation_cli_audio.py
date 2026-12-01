@@ -546,8 +546,15 @@ def asr_runtime(core_runtime, monkeypatch):
             self.backend_version = "test-whisper"
             self.model_filename = f"ggml-{name}.bin"
             self.model_digest = state.model_digest
-            self.parameters = {"model": name, "language_override": language}
-            if str(device) != "cpu":
+            gpu = str(device) == "cuda:0"
+            context = {"use_gpu": gpu, "flash_attn": gpu}
+            self.parameters = {
+                "model": name,
+                "language_override": language,
+                "model_options": {"context_params": context},
+            }
+            if gpu:
+                context["gpu_device"] = 0
                 self.parameters["device"] = str(device)
 
         def transcribe_reference(self, waveform):
@@ -729,7 +736,11 @@ def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
         assert record.configuration.asr_backend_version == "test-whisper"
         assert record.configuration.metric_backend_versions["jiwer"] == "test-jiwer"
         assert record.configuration.parameters["ter"] == {"word_tokenization": "whitespace"}
-        assert record.configuration.parameters["asr"] == {"model": "base", "language_override": None}
+        assert record.configuration.parameters["asr"] == {
+            "model": "base",
+            "language_override": None,
+            "model_options": {"context_params": {"use_gpu": False, "flash_attn": False}},
+        }
         assert record.configuration.model_digests["ggml-base.bin"] == asr_runtime.model_digest
         assert record.channels["R"].reference_transcript.language == "fr"
         assert record.channels["R"].reference_active_samples == 1400
@@ -1074,6 +1085,49 @@ def test_cli_cuda_propagates_device_and_reuses_only_its_own_results(tmp_path, co
     assert not core_runtime.vad_calls
     (summary,) = tmp_path.glob(f"summary_*_{cuda.evaluation_id}_*.json")
     assert json.loads(summary.read_text())["recordings"]["reused"] == 1
+
+
+def test_full_protocol_reports_use_logical_cuda_settings(tmp_path, core_runtime, asr_runtime, fake_cuda, monkeypatch):
+    """Reports keep logical CUDA settings stable and overwrite only the requested evaluation ID."""
+    write_triple(tmp_path)
+    args = ["--input_dir", str(tmp_path), "--speaker_model_path", str(tmp_path / MODEL_NAME)]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert main(args) == 0
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert main([*args, "--gpu"]) == 0
+
+    cpu, cuda = sorted(results_in(tmp_path), key=lambda result: result.configuration.parameters["vad"]["device"])
+    assert cpu.configuration.metrics == cuda.configuration.metrics == tuple(sorted(ALL_METRICS))
+    assert cpu.configuration.model_digests == cuda.configuration.model_digests
+    assert cpu.evaluation_id != cuda.evaluation_id
+    settings = cuda.configuration.parameters
+    for name in ("vad", "si_sdr", "dnsmos_p808", "speaker_cosine", "asr"):
+        assert settings[name]["device"] == "cuda:0"
+    for name in ("dnsmos_p808", "speaker_cosine"):
+        assert settings[name]["provider"] == "CUDAExecutionProvider"
+    assert settings["asr"]["model_options"]["context_params"] == {
+        "use_gpu": True,
+        "gpu_device": 0,
+        "flash_attn": True,
+    }
+
+    cpu_reports = {path: path.read_bytes() for path in tmp_path.glob(f"*{cpu.evaluation_id}*")}
+    assert len(cpu_reports) == 3
+    (cuda_summary,) = tmp_path.glob(f"summary_*_{cuda.evaluation_id}_*.json")
+    core_runtime.vad_calls.clear()
+    asr_runtime.separations.clear()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-01234567")
+    assert main([*args, "--gpu"]) == 0
+    assert json.loads(cuda_summary.read_text())["recordings"]["reused"] == 1
+    assert not core_runtime.vad_calls
+    assert not asr_runtime.separations
+
+    assert main([*args, "--gpu", "--overwrite"]) == 0
+    assert json.loads(cuda_summary.read_text())["recordings"]["reused"] == 0
+    assert core_runtime.vad_calls
+    assert len(asr_runtime.separations) == 2
+    assert len(results_in(tmp_path)) == 2
+    assert all(path.read_bytes() == content for path, content in cpu_reports.items())
 
 
 def test_cli_cuda_without_si_sdr_still_initializes_vad(tmp_path, core_runtime, fake_cuda) -> None:
