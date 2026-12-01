@@ -65,24 +65,27 @@ class SileroVad:
 
     def __init__(self, *, device: str | torch.device = "cpu") -> None:
         """Load, fingerprint, and place the packaged model, keeping imports lazy."""
-        import torch
-        from silero_vad import get_speech_timestamps, load_silero_vad
+        try:
+            import torch
+            from silero_vad import get_speech_timestamps, load_silero_vad
 
-        self.backend_version = version("silero-vad")
+            self.backend_version = version("silero-vad")
+            model_path = files("silero_vad.data").joinpath("silero_vad.jit")
+            model_bytes = model_path.read_bytes()
+            model = load_silero_vad(onnx=False)
+            model.to(device)
+            self._model = model.eval()
+        except (ImportError, OSError, RuntimeError) as exc:
+            setup = "Install the eval extra."
+            if str(device).startswith("cuda"):
+                setup += " Check the PyTorch CUDA build and NVIDIA driver."
+            raise RuntimeError(f"Silero VAD initialization failed on {device}. {setup} {exc}") from exc
+
         self.torch_version = torch.__version__
-        model_path = files("silero_vad.data").joinpath("silero_vad.jit")
-        model_bytes = model_path.read_bytes()
         self.model_digest = sha256(model_bytes).hexdigest()
         self._torch = torch
         self._device = device
         self._timestamps = get_speech_timestamps
-        model = load_silero_vad(onnx=False)
-        model.to(device)
-        self._model = model.eval()
-        if str(device).startswith("cuda"):
-            # At 16 kHz, 513 samples exercise recurrence and padding of a 512-sample window.
-            probe = np.zeros(513, dtype=np.float32)
-            self(probe)
 
     @property
     def parameters(self) -> dict[str, object]:

@@ -79,10 +79,11 @@ SI-SDR parity on fixed audio with eligible utterance and overlap intervals.
   are implemented. Any selection containing one of them, including `all`, fails
   before model initialization. PESQ, STOI, ViSQOL, and speech activity counts
   use their CPU implementations.
-- CUDA preflight runs Silero's timestamp helper on 513 silent samples to verify
-  CUDA execution through a full 512-sample window and a partial window. The
-  packaged Silero 6.2.1 JIT model handles recurrent state placement after the
-  helper resets each channel. Scoring uses the existing thresholds and padding.
+- CUDA preflight places the packaged Silero JIT model on the resolved device.
+  Opt-in pytest checks verify CUDA execution across consecutive channels,
+  including silence and a partial final window. The packaged Silero 6.2.1 JIT
+  model handles recurrent state placement after the helper resets each channel.
+  Scoring uses the existing thresholds and padding.
 - VAD and SI-SDR settings record `cpu` or `cuda:0` for evaluation identities.
   CPU reports retain their existing identities when versions and model bytes
   match.

@@ -190,10 +190,6 @@ def fake_silero(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamesp
             "return_seconds": False,
         }
         model.dirty = True
-        if samples.size == 513:
-            assert waveform.device == "cuda:0"
-            assert not samples.any()
-            return []
         assert samples.shape == (16000,)
         marker = int(samples[0])
         state.calls.append(marker)
@@ -255,12 +251,12 @@ def test_silero_channel_calls_state_reset_and_reference_reuse(fake_silero: Simpl
 
 
 def test_silero_places_model_and_full_channel_on_cuda(fake_silero: SimpleNamespace) -> None:
-    """Use matching devices through preflight and the normal timestamp call."""
+    """Place the model during preflight and run timestamps when scoring starts."""
     detector = vad.SileroVad(device="cuda:0")
-    assert fake_silero.resets == 1
+    assert fake_silero.resets == 0
     assert detector(np.full(16000, 1, dtype=np.float32)) == (Interval(0, 8000),)
     assert fake_silero.device == detector.parameters["device"] == "cuda:0"
-    assert fake_silero.resets == 2
+    assert fake_silero.resets == 1
 
 
 @pytest.mark.metric_backend

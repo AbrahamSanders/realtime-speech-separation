@@ -29,6 +29,7 @@ from realtime_speech_separation.evaluation.types import (
 from realtime_speech_separation.evaluation.vad import (
     OVERLAP_MIN_ACTIVE_SAMPLES,
     UTTERANCE_MIN_ACTIVE_SAMPLES,
+    SileroVad,
     VadBackendError,
 )
 
@@ -1064,9 +1065,10 @@ def test_cli_cuda_rejects_pending_metric_backends(tmp_path, core_runtime, fake_c
 def test_cli_cuda_rejects_failed_vad_preflight(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
     """Report a Silero CUDA initialization failure before writing reports."""
     write_triple(tmp_path)
-    monkeypatch.setattr(pipeline, "SileroVad", Mock(side_effect=VadBackendError("kernel failure")))
+    monkeypatch.setattr(pipeline, "SileroVad", SileroVad)
+    monkeypatch.setitem(sys.modules, "silero_vad", None)
     assert main(["--input_dir", str(tmp_path), "--metrics", "activity", "--gpu"]) == 1
-    assert "Silero VAD CUDA initialization failed: kernel failure" in caplog.text
+    assert "Silero VAD initialization failed on cuda:0. Install the eval extra." in caplog.text
     assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
 
 

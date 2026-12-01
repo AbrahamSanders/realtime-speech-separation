@@ -55,7 +55,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 CORE_METRICS: tuple[Metric, ...] = ("si_sdri", "overlap_si_sdri", "activity", "stoi", "stoii")
 _PENDING_CUDA_METRICS = {"dnsmos_p808", "speaker_cosine", "ter"}
-_CUDA_SETUP = "Install a CUDA build of PyTorch and check the NVIDIA driver and CUDA_VISIBLE_DEVICES."
 METRIC_FAMILIES = {
     "si_sdri": "si_sdr",
     "overlap_si_sdri": "si_sdr",
@@ -75,7 +74,10 @@ class EvaluationUnavailableError(RuntimeError):
 
 def _cuda_device() -> torch.device:
     """Resolve the first visible CUDA device and report an unavailable PyTorch runtime."""
-    error = f"--gpu requires CUDA-enabled PyTorch and a visible NVIDIA GPU. {_CUDA_SETUP}"
+    error = (
+        "--gpu requires CUDA-enabled PyTorch and a visible NVIDIA GPU. "
+        "Install a CUDA build of PyTorch and check the NVIDIA driver and CUDA_VISIBLE_DEVICES."
+    )
     try:
         import torch
 
@@ -150,14 +152,7 @@ def create_pipeline(
             if "min_active_samples" not in getattr(adapter, "parameters", {}):
                 raise RuntimeError(f"{family} adapter must declare min_active_samples")
             adapters[family] = adapter
-        try:
-            detector = SileroVad(device=device)
-        except (ImportError, OSError, RuntimeError) as exc:
-            if gpu:
-                raise RuntimeError(
-                    f"Silero VAD CUDA initialization failed: {exc}. Install the eval extra. {_CUDA_SETUP}"
-                ) from exc
-            raise
+        detector = SileroVad(device=device)
     except (ImportError, OSError, RuntimeError) as exc:
         raise EvaluationUnavailableError(f"Evaluation backend preflight failed: {exc}") from exc
     versions = {"numpy": version("numpy"), "librosa": version("librosa"), "soundfile": version("soundfile")}
