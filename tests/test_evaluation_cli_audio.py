@@ -5,14 +5,15 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 import soundfile as sf
 
-from realtime_speech_separation.eval_cli import main
+from realtime_speech_separation.eval_cli import main as cli_main
 from realtime_speech_separation.evaluation import pipeline, speaker
 from realtime_speech_separation.evaluation.asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError
 from realtime_speech_separation.evaluation.metrics import CHARACTER_TOKEN_LANGUAGES, DnsmosP808, MetricScore
@@ -32,6 +33,40 @@ from realtime_speech_separation.evaluation.vad import (
     SileroVad,
     VadBackendError,
 )
+
+
+def main(argv: list[str]) -> int:
+    """Simulate separate CLI processes while retaining the in-process backend fakes."""
+    with patch.object(pipeline, "_PIPELINE_SLOT", Lock()):
+        return cli_main(argv)
+
+
+def test_pipeline_requires_factory() -> None:
+    """Direct construction cannot bypass the process-wide factory guard."""
+    with pytest.raises(TypeError, match=r"Use EvaluationPipeline\.create\(\)"):
+        pipeline.EvaluationPipeline()
+
+
+def test_cli_allows_only_one_pipeline_per_process(tmp_path, core_runtime, caplog) -> None:
+    """Reject a second run before it initializes backends, even with a different filter."""
+    write_triple(tmp_path)
+    args = ["--input_dir", str(tmp_path), "--metrics", "activity"]
+    with patch.object(pipeline, "_PIPELINE_SLOT", Lock()):
+        assert cli_main(args) == 0
+        assert cli_main([*args, "--input_filter", tmp_path.name]) == 1
+    assert core_runtime.loads == {"vad": 1}
+    assert "Start another rtss.eval process with a different --input_filter" in caplog.text
+
+
+def test_cli_releases_pipeline_slot_after_failed_preflight(tmp_path, core_runtime) -> None:
+    """A failed attempt leaves the slot available for a successful setup."""
+    write_triple(tmp_path)
+    args = ["--input_dir", str(tmp_path), "--metrics", "activity"]
+    with patch.object(pipeline, "_PIPELINE_SLOT", Lock()):
+        assert cli_main([*args, "--input_filter", "unmatched"]) == 0
+        with patch.object(pipeline, "SileroVad", side_effect=RuntimeError("preflight failed")):
+            assert cli_main(args) == 1
+        assert cli_main(args) == 0
 
 
 @pytest.fixture

@@ -142,7 +142,9 @@ to the specific inference configuration used. This ensures reproducibility and t
 The `rtss.eval` CLI discovers aligned mixture, reference, and separated triples
 and groups results by inference hash. The pipeline uses the selected metric
 backends and shares reference VAD, baselines, speaker prototypes, and transcripts
-across inference variants of each mixture. Reporting writes per-separation JSONs
+across inference variants of each mixture. `EvaluationPipeline.create()` allows
+one pipeline per process. Run additional pipelines in separate `rtss.eval`
+processes with disjoint `--input_filter` selections. Reporting writes per-separation JSONs
 and pools the selected results into JSON and recording CSV reports.
 [CLI](../src/realtime_speech_separation/eval_cli.py) ·
 [Pipeline](../src/realtime_speech_separation/evaluation/pipeline.py) ·

@@ -9,7 +9,7 @@ from tqdm import tqdm
 
 from .evaluation.asr import DEFAULT_ASR_MODEL_NAME
 from .evaluation.audio import EVALUATION_SAMPLE_RATE
-from .evaluation.pipeline import EvaluationUnavailableError, create_pipeline
+from .evaluation.pipeline import EvaluationPipeline, EvaluationUnavailableError
 from .evaluation.reporting import group_results, has_failures, write_reports
 from .evaluation.types import ALL_METRICS
 from .utils.data_utils import RAW_AUDIO_EXTENSIONS, get_audio_files
@@ -85,7 +85,7 @@ def run_eval(args: argparse.Namespace) -> bool:
     if not jobs:
         return False
 
-    pipeline = create_pipeline(
+    pipeline = EvaluationPipeline.create(
         input_dir,
         args.metrics,
         gpu=args.gpu,

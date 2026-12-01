@@ -9,7 +9,8 @@ from dataclasses import replace
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, Self
 
 from .asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError, WhisperAsr
 from .audio import MIN_RECORDING_SECONDS, AudioTriple, load_audio_triple
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     import torch
 
 logger = logging.getLogger(__name__)
+_PIPELINE_SLOT = Lock()
 CORE_METRICS: tuple[Metric, ...] = ("si_sdri", "overlap_si_sdri", "activity", "stoi", "stoii")
 METRIC_FAMILIES = {
     "si_sdri": "si_sdr",
@@ -68,7 +70,7 @@ IntervalAdapter = SiSdr | Stoi | Pesq | Visqol | DnsmosP808 | SpeakerCosine
 
 
 class EvaluationUnavailableError(RuntimeError):
-    """A selected metric family, package, or model is unavailable before processing."""
+    """The evaluation pipeline cannot start or process the requested input."""
 
 
 def _cuda_device() -> torch.device:
@@ -105,95 +107,6 @@ def _resolve_metrics(names: Sequence[str]) -> tuple[Metric, ...]:
     return tuple(sorted(selected))
 
 
-def create_pipeline(
-    input_dir: Path,
-    metrics: Sequence[str],
-    *,
-    gpu: bool = False,
-    speaker_model_path: Path | None = None,
-    asr_model_name: str = DEFAULT_ASR_MODEL_NAME,
-    asr_language: str | None = None,
-) -> EvaluationPipeline:
-    """Resolve the device and preflight selected adapters and model assets before processing."""
-    metrics = _resolve_metrics(metrics)
-    device: str | torch.device = "cpu"
-    if gpu:
-        device = _cuda_device()
-        if "ter" in metrics:
-            raise EvaluationUnavailableError(
-                "CUDA support is pending for ter. Use CPU mode for TER or select metrics that omit ter."
-            )
-    adapters: dict[str, IntervalAdapter] = {}
-    speaker_extractor = None
-    asr_adapter = None
-    ter_adapter = None
-    # Import and initialize only requested metric families, before any output writes.
-    try:
-        if "ter" in metrics:
-            asr_adapter = WhisperAsr(asr_model_name, asr_language)
-            ter_adapter = Ter()
-        if "speaker_cosine" in metrics:
-            speaker_extractor = WeSpeaker(speaker_model_path, device=device)
-            adapters["speaker_cosine"] = SpeakerCosine(speaker_extractor)
-        families = {METRIC_FAMILIES[name] for name in metrics if name in METRIC_FAMILIES}
-        factories = {
-            "si_sdr": partial(SiSdr, device=device),
-            "stoi": Stoi,
-            "pesq": Pesq,
-            "visqol": Visqol,
-            "dnsmos_p808": partial(DnsmosP808, device=device),
-        }
-        for family in sorted(families - adapters.keys()):
-            adapter = factories[family]()
-            if "min_active_samples" not in getattr(adapter, "parameters", {}):
-                raise RuntimeError(f"{family} adapter must declare min_active_samples")
-            adapters[family] = adapter
-        detector = SileroVad(device=device)
-    except (ImportError, OSError, RuntimeError) as exc:
-        raise EvaluationUnavailableError(f"Evaluation backend preflight failed: {exc}") from exc
-    versions = {"numpy": version("numpy"), "librosa": version("librosa"), "soundfile": version("soundfile")}
-    versions["torch"] = str(detector.torch_version)
-    for adapter in adapters.values():
-        versions.update(adapter.versions)
-    model_digests = {"silero_vad.jit": detector.model_digest}
-    if "visqol" in adapters:
-        model_digests["visqol_speech.tflite"] = adapters["visqol"].model_digest
-    if "dnsmos_p808" in adapters:
-        model_digests.update(adapters["dnsmos_p808"].model_digests)
-    parameters = {name: adapter.parameters for name, adapter in adapters.items()}
-    if speaker_extractor is not None:
-        model_digests[MODEL_NAME] = speaker_extractor.model_digest
-    if asr_adapter is not None:
-        model_digests[asr_adapter.model_filename] = asr_adapter.model_digest
-        parameters["asr"] = asr_adapter.parameters
-    if ter_adapter is not None:
-        versions.update(ter_adapter.versions)
-        parameters["ter"] = ter_adapter.parameters
-    configuration = EvaluationConfig(
-        metrics=metrics,
-        parameters={
-            "protocol_scope": "full" if len(metrics) == len(ALL_METRICS) else "partial",
-            "vad": detector.parameters,
-            "timing": {
-                "min_recording_seconds": MIN_RECORDING_SECONDS,
-                "merge_gap_samples": MERGE_GAP_SAMPLES,
-                "utterance_min_active_samples": UTTERANCE_MIN_ACTIVE_SAMPLES,
-                "overlap_min_active_samples": OVERLAP_MIN_ACTIVE_SAMPLES,
-                "overlap_min_span_samples": OVERLAP_MIN_SPAN_SAMPLES,
-                "activity_frame_samples": ACTIVITY_FRAME_SAMPLES,
-                "activity_majority": "strict_actual_frame_span",
-            },
-            **parameters,
-        },
-        metric_backend_versions=versions,
-        vad_backend_version=detector.backend_version,
-        speaker_backend_version=speaker_extractor.backend_version if speaker_extractor is not None else None,
-        asr_backend_version=asr_adapter.backend_version if asr_adapter is not None else None,
-        model_digests=model_digests,
-    )
-    return EvaluationPipeline(input_dir, configuration, detector, adapters, speaker_extractor, asr_adapter, ter_adapter)
-
-
 def _interval_result(
     interval: Interval, source: IntervalSource, output: MetricScore, baseline: MetricScore | None = None
 ) -> IntervalMetricResult:
@@ -227,21 +140,125 @@ class EvaluationPipeline:
     mixture. Failed results are persisted for diagnosis and recomputed later.
     """
 
-    def __init__(
+    def __new__(cls) -> Self:
+        """Require construction through the factory that claims the pipeline slot."""
+        raise TypeError("Use EvaluationPipeline.create() to construct an evaluation pipeline.")
+
+    @classmethod
+    def create(
+        cls,
+        input_dir: Path,
+        metrics: Sequence[str],
+        *,
+        gpu: bool = False,
+        speaker_model_path: Path | None = None,
+        asr_model_name: str = DEFAULT_ASR_MODEL_NAME,
+        asr_language: str | None = None,
+    ) -> Self:
+        """Create the process's sole pipeline and allow retries after failed preflight."""
+        if not _PIPELINE_SLOT.acquire(blocking=False):
+            raise EvaluationUnavailableError(
+                "Only one evaluation pipeline can be created per process. "
+                "Start another rtss.eval process with a different --input_filter."
+            )
+        try:
+            pipeline = object.__new__(cls)
+            pipeline._initialize(input_dir, metrics, gpu, speaker_model_path, asr_model_name, asr_language)
+        except BaseException:
+            _PIPELINE_SLOT.release()
+            raise
+        return pipeline
+
+    def _initialize(
         self,
         input_dir: Path,
-        configuration: EvaluationConfig,
-        detector: SpeechDetector,
-        adapters: dict[str, IntervalAdapter],
-        speaker_extractor: WeSpeaker | None = None,
-        asr_adapter: WhisperAsr | None = None,
-        ter_adapter: Ter | None = None,
+        metrics: Sequence[str],
+        gpu: bool,
+        speaker_model_path: Path | None,
+        asr_model_name: str,
+        asr_language: str | None,
     ) -> None:
-        """Keep shared resources and resolved identity; do not load audio yet."""
+        """Resolve the device and preflight selected adapters and model assets before processing."""
+        metrics = _resolve_metrics(metrics)
+        device: str | torch.device = "cpu"
+        if gpu:
+            device = _cuda_device()
+            if "ter" in metrics:
+                raise EvaluationUnavailableError(
+                    "CUDA support is pending for ter. Use CPU mode for TER or select metrics that omit ter."
+                )
+        adapters: dict[str, IntervalAdapter] = {}
+        speaker_extractor = None
+        asr_adapter = None
+        ter_adapter = None
+        # Import and initialize only requested metric families, before any output writes.
+        try:
+            if "ter" in metrics:
+                asr_adapter = WhisperAsr(asr_model_name, asr_language)
+                ter_adapter = Ter()
+            if "speaker_cosine" in metrics:
+                speaker_extractor = WeSpeaker(speaker_model_path, device=device)
+                adapters["speaker_cosine"] = SpeakerCosine(speaker_extractor)
+            families = {METRIC_FAMILIES[name] for name in metrics if name in METRIC_FAMILIES}
+            factories = {
+                "si_sdr": partial(SiSdr, device=device),
+                "stoi": Stoi,
+                "pesq": Pesq,
+                "visqol": Visqol,
+                "dnsmos_p808": partial(DnsmosP808, device=device),
+            }
+            for family in sorted(families - adapters.keys()):
+                adapter = factories[family]()
+                if "min_active_samples" not in getattr(adapter, "parameters", {}):
+                    raise RuntimeError(f"{family} adapter must declare min_active_samples")
+                adapters[family] = adapter
+            detector = SileroVad(device=device)
+        except (ImportError, OSError, RuntimeError) as exc:
+            raise EvaluationUnavailableError(f"Evaluation backend preflight failed: {exc}") from exc
+        versions = {"numpy": version("numpy"), "librosa": version("librosa"), "soundfile": version("soundfile")}
+        versions["torch"] = str(detector.torch_version)
+        for adapter in adapters.values():
+            versions.update(adapter.versions)
+        model_digests = {"silero_vad.jit": detector.model_digest}
+        if "visqol" in adapters:
+            model_digests["visqol_speech.tflite"] = adapters["visqol"].model_digest
+        if "dnsmos_p808" in adapters:
+            model_digests.update(adapters["dnsmos_p808"].model_digests)
+        parameters = {name: adapter.parameters for name, adapter in adapters.items()}
+        if speaker_extractor is not None:
+            model_digests[MODEL_NAME] = speaker_extractor.model_digest
+        if asr_adapter is not None:
+            model_digests[asr_adapter.model_filename] = asr_adapter.model_digest
+            parameters["asr"] = asr_adapter.parameters
+        if ter_adapter is not None:
+            versions.update(ter_adapter.versions)
+            parameters["ter"] = ter_adapter.parameters
+        configuration = EvaluationConfig(
+            metrics=metrics,
+            parameters={
+                "protocol_scope": "full" if len(metrics) == len(ALL_METRICS) else "partial",
+                "vad": detector.parameters,
+                "timing": {
+                    "min_recording_seconds": MIN_RECORDING_SECONDS,
+                    "merge_gap_samples": MERGE_GAP_SAMPLES,
+                    "utterance_min_active_samples": UTTERANCE_MIN_ACTIVE_SAMPLES,
+                    "overlap_min_active_samples": OVERLAP_MIN_ACTIVE_SAMPLES,
+                    "overlap_min_span_samples": OVERLAP_MIN_SPAN_SAMPLES,
+                    "activity_frame_samples": ACTIVITY_FRAME_SAMPLES,
+                    "activity_majority": "strict_actual_frame_span",
+                },
+                **parameters,
+            },
+            metric_backend_versions=versions,
+            vad_backend_version=detector.backend_version,
+            speaker_backend_version=speaker_extractor.backend_version if speaker_extractor is not None else None,
+            asr_backend_version=asr_adapter.backend_version if asr_adapter is not None else None,
+            model_digests=model_digests,
+        )
         self.input_dir = input_dir
         self.configuration = configuration
         self.evaluation_id = evaluation_identity(configuration)
-        self.detector = detector
+        self.detector: SpeechDetector = detector
         self.adapters = adapters
         self.speaker_extractor = speaker_extractor
         self.asr_adapter = asr_adapter

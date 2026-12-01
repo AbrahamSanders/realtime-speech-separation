@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
-from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -36,7 +35,6 @@ DNSMOS_MODEL_DIGESTS = {
     "model_v8.onnx": "9246480c58567bc6affd4200938e77eef49468c8bc7ed3776d109c07456f6e91",
     "sig_bak_ovr.onnx": "269fbebdb513aa23cddfbb593542ecc540284a91849ac50516870e1ac78f6edd",
 }
-_DNSMOS_SESSION_LOCK = Lock()
 CHARACTER_TOKEN_LANGUAGES = frozenset({"bo", "ja", "km", "lo", "my", "th", "yue", "zh"})
 
 
@@ -372,8 +370,8 @@ class DnsmosP808:
         """Provision both verified assets and preload their TorchMetrics sessions."""
         import torch
 
-        self._device = torch.device(device)
-        use_cuda = self._device.type == "cuda"
+        device = torch.device(device)
+        use_cuda = device.type == "cuda"
         ort = load_onnxruntime("DNSMOS", cuda=use_cuda)
         from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
         from torchmetrics.functional.audio import dnsmos
@@ -394,16 +392,16 @@ class DnsmosP808:
         }
         self.parameters = {
             "sample_rate": EVALUATION_SAMPLE_RATE,
-            "device": str(self._device),
+            "device": str(device),
             "personalized": False,
             "cache_session": True,
             "component": "p808_mos",
             "window_seconds": dnsmos.INPUT_LENGTH,
             "min_active_samples": MODEL_QUALITY_MIN_ACTIVE_SAMPLES,
         }
-        self._session_paths = {name: f"{dnsmos.DNSMOS_DIR}/DNSMOS/{name}" for name in DNSMOS_MODEL_DIGESTS}
+        session_paths = {name: f"{dnsmos.DNSMOS_DIR}/DNSMOS/{name}" for name in DNSMOS_MODEL_DIGESTS}
         self.model_digests = {}
-        for name, session_path in self._session_paths.items():
+        for name, session_path in session_paths.items():
             path = Path(session_path).expanduser()
             url = f"{DNSMOS_MODEL_URL}/{name}"
             try:
@@ -412,8 +410,10 @@ class DnsmosP808:
                 raise RuntimeError(f"Cannot cache DNSMOS model at {path}: {exc}") from exc
             self.model_digests[f"dnsmos/{name}"] = digest
 
-        self._load_session = dnsmos._cached_load_session
-        self._load_errors = (
+        # Keep the functional API's unexpanded paths and exact session cache keys.
+        load_session = dnsmos._cached_load_session
+        load_session.cache_clear()
+        load_errors = (
             *self._scoring_errors,
             OSError,
             ort_errors.InvalidProtobuf,
@@ -421,24 +421,17 @@ class DnsmosP808:
             ort_errors.NoModel,
             ort_errors.NoSuchFile,
         )
-        with _DNSMOS_SESSION_LOCK:
-            self._load_session.cache_clear()
-            self._preload_sessions()
-        if use_cuda:
-            self.parameters["provider"] = CUDA_PROVIDER
-
-    def _preload_sessions(self) -> None:
-        """Use the functional API's unexpanded paths and session cache keys."""
-        use_cuda = self._device.type == "cuda"
-        for session_path in self._session_paths.values():
+        for session_path in session_paths.values():
             path = Path(session_path).expanduser()
             try:
-                session = self._load_session(session_path, self._device, None)
-            except self._load_errors as exc:
+                session = load_session(session_path, device, None)
+            except load_errors as exc:
                 setup = f". {CUDA_SETUP}" if use_cuda else ""
                 raise RuntimeError(f"Cannot load DNSMOS model at {path}: {exc}{setup}") from exc
             if use_cuda:
                 verify_cuda_session(session, f"DNSMOS model at {path}")
+        if use_cuda:
+            self.parameters["provider"] = CUDA_PROVIDER
 
     def __call__(self, estimate: NDArray[np.float32]) -> MetricScore:
         """Score a complete separated utterance at 16 kHz and retain P.808 MOS."""
@@ -447,18 +440,14 @@ class DnsmosP808:
         contiguous_estimate = np.ascontiguousarray(estimate)
         prediction = self._torch.from_numpy(contiguous_estimate)
         try:
-            with _DNSMOS_SESSION_LOCK:
-                # Another pipeline may have cleared the shared TorchMetrics cache.
-                if self._device.type == "cuda":
-                    self._preload_sessions()
-                scores = self._call(
-                    prediction,
-                    self.parameters["sample_rate"],
-                    personalized=self.parameters["personalized"],
-                    device=self.parameters["device"],
-                    num_threads=None,
-                    cache_session=self.parameters["cache_session"],
-                )
+            scores = self._call(
+                prediction,
+                self.parameters["sample_rate"],
+                personalized=self.parameters["personalized"],
+                device=self.parameters["device"],
+                num_threads=None,
+                cache_session=self.parameters["cache_session"],
+            )
         except self._scoring_errors as exc:
             return MetricScore("failed", reason=f"dnsmos_backend_error: {exc}")
         components = ("p808_mos", "mos_sig", "mos_bak", "mos_ovr")

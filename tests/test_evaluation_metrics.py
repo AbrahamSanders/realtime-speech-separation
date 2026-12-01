@@ -446,7 +446,7 @@ def test_dnsmos_selects_p808_and_passes_complete_utterance(fake_dnsmos: SimpleNa
 
 
 def test_dnsmos_cuda_scores_with_preflight_sessions(fake_dnsmos: SimpleNamespace, monkeypatch) -> None:
-    """Scoring uses the cached indexed CUDA sessions even after another pipeline preflights."""
+    """Scoring reuses the indexed CUDA sessions verified during preflight."""
     backend = fake_dnsmos.backend
     device_type = sys.modules["torch"].device
     device = device_type("cuda:0")
@@ -489,9 +489,9 @@ def test_dnsmos_cuda_scores_with_preflight_sessions(fake_dnsmos: SimpleNamespace
     assert adapter(samples) == metrics.MetricScore("scored", 3.5)
     assert load_session.cache_info().misses == 2
 
-    metrics.DnsmosP808()
     assert adapter(samples) == metrics.MetricScore("scored", 3.5)
-    assert load_session.cache_info().misses == 4
+    assert load_session.cache_info().misses == 2
+    assert load_session.cache_info().hits == 4
 
 
 @pytest.mark.parametrize("fallback_index", [0, 1])
