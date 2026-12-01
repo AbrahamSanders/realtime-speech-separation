@@ -150,11 +150,6 @@ and pools the selected results into JSON and recording CSV reports.
 [Pipeline](../src/realtime_speech_separation/evaluation/pipeline.py) ·
 [Reporting](../src/realtime_speech_separation/evaluation/reporting.py)
 
-The managed installs use Conda with conda-forge on Linux x86-64 with glibc 2.39
-or newer. Run `bash scripts/setup_eval.sh cpu` for CPU evaluation or
-`bash scripts/setup_eval.sh gpu` on a host with a CUDA 13-compatible NVIDIA GPU
-and driver. [Managed install and activation](../README.md#managed-install-for-full-evaluation)
-
 Evaluation defaults to CPU. With `--gpu`, Silero VAD, the shared SI-SDR adapter,
 DNSMOS, WeSpeaker, and Whisper use `cuda:0`, the first visible CUDA device.
 Set `CUDA_VISIBLE_DEVICES` to choose which GPU appears there. Whisper uses a
@@ -177,3 +172,31 @@ The development script extracts 3% of the dev set, runs GPU inference, and then
 runs the full evaluation protocol on CPU using the provisioned backends and
 assets. [Development script](../eval_inference_0.03.sh) ·
 [Run-eval workflow](../.agents/skills/run-eval/SKILL.md)
+
+### Managed evaluation environments
+
+Use Conda configured for conda-forge, such as Miniforge, on Linux x86-64 with
+glibc 2.39 or newer. Run the setup from the repository root.
+[First-run downloads and model caches](../README.md#first-run-and-model-caches)
+
+#### Managed CPU setup
+
+```bash
+bash scripts/setup_eval.sh cpu
+conda activate rtss-eval
+```
+
+You can also create the CPU environment directly with
+`conda env create --file environment.eval.yml`.
+
+#### Managed GPU setup
+
+Use a CUDA 13-compatible NVIDIA GPU and host driver. Choose the GPU by index or
+UUID so the Whisper build targets the device you plan to use for evaluation.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/setup_eval.sh gpu
+conda activate rtss-eval-gpu
+```
+
+[Evaluation commands and input layout](../README.md#evaluation-cli)

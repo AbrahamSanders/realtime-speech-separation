@@ -54,34 +54,23 @@ runtime stacks. Python support for extras depends on their dependencies.
 ### Managed install for full evaluation
 
 The managed installs use Python 3.12 on Linux x86-64 with glibc 2.39 or newer.
-Use Conda configured for conda-forge, such as Miniforge, and run the setup from
-the repository root. Both installs include prebuilt PESQ and ViSQOL.
+Both include prebuilt PESQ and ViSQOL.
 
 #### CPU
 
-The CPU setup uses prebuilt packages and can also be run directly with
-`conda env create --file environment.eval.yml`.
-
-```bash
-bash scripts/setup_eval.sh cpu
-conda activate rtss-eval
-rtss.eval --input_dir eval_inputs
-```
+Use the managed CPU setup for full evaluation without a compiler. Once the
+environment is ready, run `rtss.eval --input_dir eval_inputs` with your audio
+triples. [Managed CPU setup](docs/architecture.md#managed-cpu-setup)
 
 #### NVIDIA GPU
 
 The GPU setup requires a CUDA 13-compatible NVIDIA GPU and host driver.
-The setup installs the toolkit and a C++ compiler in the Conda environment,
-builds a CUDA Whisper wheel, and then installs the evaluation dependencies.
+The setup installs the toolkit and a C++ compiler, builds a CUDA Whisper
+wheel, and then installs the evaluation dependencies.
 The build targets the visible GPU architecture by default. Set
 `CUDA_VISIBLE_DEVICES` before setup and evaluation to select a GPU by index or
-UUID. [NVIDIA driver compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
-
-```bash
-CUDA_VISIBLE_DEVICES=0 bash scripts/setup_eval.sh gpu
-conda activate rtss-eval-gpu
-CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
-```
+UUID. [Managed GPU setup](docs/architecture.md#managed-gpu-setup) ·
+[NVIDIA driver compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
 
 #### First run and model caches
 
@@ -92,18 +81,51 @@ about 5 GB, and installation also needs room for temporary package files. Keep
 the caches to evaluate new audio or reuse existing results offline.
 `--metrics core` works offline with empty download caches because Silero VAD
 ships with its package.
-[Stage 5 validation](docs/plans/eval_zero_config.md#stage-5--verify-and-document-the-first-run-workflow)
 
 ### Self-managed evaluation
 
-For a self-managed `.[eval]` install, supply a compatible speequal wheel for
-ViSQOL. For DNSMOS or WeSpeaker, install exactly one ONNX Runtime distribution.
-Use `onnxruntime` for CPU or `onnxruntime-gpu` for CUDA. The GPU wheel also
-supports CPU evaluation. If pip builds PESQ from PyPI, it needs a C compiler and Python
-development headers.
-[PESQ build notes](docs/plans/eval_cli.md#stage-5--add-pesq) ·
-[ViSQOL wheel notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol) ·
-[Self-managed CUDA setup](docs/plans/eval_gpu.md#self-managed-cuda-install)
+Install the evaluation extra from the repository root. If you plan to use
+CUDA, install compatible CUDA builds of PyTorch and TorchAudio first and
+follow the Whisper build steps below for GPU transcription. The extra includes
+PESQ. If pip builds PESQ from source, make a C compiler and headers for your
+Python version available.
+
+```bash
+python -m pip install -e '.[eval]'
+```
+
+For ViSQOL, install a speequal binary wheel. The Linux x86-64 wheels for
+`3.3.3.post1` cover CPython 3.12 and 3.14 with glibc 2.39 or newer.
+[speequal release files](https://pypi.org/project/speequal/3.3.3.post1/#files)
+
+```bash
+python -m pip install --only-binary=speequal 'speequal>=3.3.3.post1'
+```
+
+For DNSMOS or WeSpeaker, choose one ONNX Runtime distribution. The CUDA wheel
+supports CPU evaluation as well.
+
+```bash
+# CPU
+python -m pip install 'onnxruntime>=1.20.1'
+
+# CUDA 13 (use compatible CUDA builds of PyTorch and TorchAudio)
+python -m pip install 'onnxruntime-gpu[cuda,cudnn]>=1.32'
+```
+
+To run token error rate (TER) with `--gpu`, build pywhispercpp with CUDA before
+installing `.[eval]`. Make the CUDA toolkit and a compatible C++ compiler
+available to CMake, and adjust `/usr/local/cuda/lib64` if your toolkit is
+installed elsewhere. `--force-reinstall` replaces an existing CPU wheel of the
+same version. [CUDA compiler requirements](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/#host-compiler-support-policy)
+
+```bash
+DEBUG=0 GGML_CUDA=1 CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    CMAKE_INSTALL_RPATH='$ORIGIN;/usr/local/cuda/lib64' \
+    python -m pip install --force-reinstall --no-deps --no-cache-dir \
+    --no-binary=pywhispercpp 'pywhispercpp==1.5.1'
+python -m pip install -e '.[eval]'
+```
 
 ## Usage
 
@@ -122,7 +144,19 @@ rtss.separate \
 
 ### Evaluation CLI
 
-After inference is complete, you can run evaluation using the CLI:
+Put the mixture, reference, and each separation together in `--input_dir` or
+in the same subdirectory. Here is an example of the filenames `rtss.eval` pairs.
+
+| Example file | Audio |
+| --- | --- |
+| `clip.wav` | Mono mixture |
+| `clip_reference.wav` | Stereo reference with the target on the left and residual speakers on the right |
+| `clip_separated_run1.wav` | Separation with the same channel order, or mono for target-only output |
+
+The reference uses the same extension as the mixture. The CLI uses the suffix
+after `_separated_` to group reports by inference configuration. `rtss.separate`
+generates this suffix automatically. When bringing your own outputs, use a
+consistent suffix across recordings for each separator configuration.
 
 ```bash
 # Example: evaluate all mixture + separation + reference triples in `output/eval/dataset_magicodec_131k_60s_dev_metadata`
@@ -138,12 +172,10 @@ runs the full protocol. Metric subsets are marked as partial evaluations.
 [Managed install](#managed-install-for-full-evaluation) ·
 [Evaluation protocol](docs/evaluation-protocol.md)
 
-Evaluation uses the supplied mixture, reference, and separated audio and packaged
-Silero VAD. Evaluation runs on CPU by default. Enrollment and dataset metadata
-are unnecessary. Channels keep their target/residual assignment, and evaluation
-supports target-only output. Evaluation resamples the audio to 16 kHz. The three
-files must already be aligned and must have equal lengths of at least one second
-after resampling.
+Evaluation runs on CPU by default and uses the packaged Silero VAD. Enrollment
+and dataset metadata are optional. Evaluation resamples the audio to 16 kHz.
+The three files must already be aligned and must have equal lengths of at least
+one second after resampling.
 
 Use `--gpu` to run Silero VAD, SI-SDR, DNSMOS, WeSpeaker, and Whisper on
 `cuda:0`, the first CUDA device visible to the process. The default metric
@@ -157,7 +189,7 @@ between CPU and CUDA.
 CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu
 ```
 
-[Managed NVIDIA GPU install](#nvidia-gpu) · [CPU and CUDA validation](docs/plans/eval_gpu.md#stage-4--verify-reports-and-document-the-workflow)
+[Managed NVIDIA GPU install](#nvidia-gpu) · [Self-managed evaluation](#self-managed-evaluation)
 
 #### Reports and dataset selections
 
