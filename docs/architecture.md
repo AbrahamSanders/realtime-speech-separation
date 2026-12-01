@@ -148,10 +148,12 @@ and pools the selected results into JSON and recording CSV reports.
 [Pipeline](../src/realtime_speech_separation/evaluation/pipeline.py) ·
 [Reporting](../src/realtime_speech_separation/evaluation/reporting.py)
 
-Evaluation defaults to CPU. With `--gpu`, Stage 1 runs Silero VAD and the shared
-SI-SDR adapter on the first visible CUDA device. Their device settings are part
-of the report configuration and evaluation ID.
-[Stage 1 details](plans/eval_gpu.md#stage-1--add-the-cli-flag-and-place-the-pytorch-workloads)
+Evaluation defaults to CPU. With `--gpu`, Silero VAD, the shared SI-SDR adapter,
+DNSMOS, and WeSpeaker use the first visible CUDA device. DNSMOS mel features and
+WeSpeaker filterbanks are computed on CPU. The verified ONNX provider and CUDA
+device settings are part of the report configuration and evaluation ID. CUDA
+evaluation currently requires a metric selection that omits TER.
+[CUDA setup](plans/eval_gpu.md#managed-cuda-install)
 
 See the evaluation protocol for metric definitions and aggregation rules, and the
 README for setup, metric selection, and report formats.

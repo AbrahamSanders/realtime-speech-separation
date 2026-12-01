@@ -13,9 +13,9 @@ import pytest
 import soundfile as sf
 
 from realtime_speech_separation.eval_cli import main
-from realtime_speech_separation.evaluation import pipeline
+from realtime_speech_separation.evaluation import pipeline, speaker
 from realtime_speech_separation.evaluation.asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError
-from realtime_speech_separation.evaluation.metrics import CHARACTER_TOKEN_LANGUAGES, MetricScore
+from realtime_speech_separation.evaluation.metrics import CHARACTER_TOKEN_LANGUAGES, DnsmosP808, MetricScore
 from realtime_speech_separation.evaluation.reporting import parse_result, result_path, selection_identity
 from realtime_speech_separation.evaluation.speaker import MODEL_NAME, WeSpeaker
 from realtime_speech_separation.evaluation.types import (
@@ -107,9 +107,10 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             score.model_digest = state.visqol_model_digest
         return score
 
-    def dnsmos_factory():
+    def dnsmos_factory(*, device="cpu"):
         """Load a fake nonintrusive adapter that receives separated audio only."""
         state.loads["dnsmos_p808"] += 1
+        state.devices["dnsmos_p808"] = device
 
         def score(estimate):
             """Retain the waveform actually passed to DNSMOS."""
@@ -123,19 +124,25 @@ def core_runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             "min_active_samples": UTTERANCE_MIN_ACTIVE_SAMPLES,
             **state.metric_parameters.get("dnsmos_p808", {}),
         }
+        if str(device) != "cpu":
+            score.parameters.update(device=str(device), provider="CUDAExecutionProvider")
         score.model_digests = state.dnsmos_model_digests.copy()
         return score
 
     class FakeSpeaker(WeSpeaker):
         """Provide a fake extractor with real pipeline eligibility and cosine scoring."""
 
-        def __init__(self, model_path):
+        def __init__(self, model_path=None, *, device="cpu"):
             """Track initialization and supply provenance without loading the ONNX session."""
+            model_path = speaker.cached_speaker_model() if model_path is None else model_path.expanduser()
             state.loads["speaker"] += 1
+            state.devices["speaker"] = device
             state.speaker_model_path = model_path
             self.backend_version = "test-speaker"
             self.versions = {"torchaudio": "test", "onnxruntime": "test"}
             self.parameters = {"min_active_samples": 48000}
+            if str(device) != "cpu":
+                self.parameters.update(device=str(device), provider="CUDAExecutionProvider")
             self.model_digest = state.speaker_model_digest
 
         def __call__(self, samples):
@@ -667,7 +674,7 @@ def test_full_cli_scores_asr_independently_of_vad_and_reuses_references(
     write_triple(tmp_path, name="mono", channels=1)
     core_runtime.vad_intervals = {1: (), 2: (Interval(100, 700), Interval(2000, 2800)), 3: (), 4: ()}
     speaker_model = tmp_path / "speaker.onnx"
-    monkeypatch.setattr(pipeline, "cached_speaker_model", lambda: speaker_model)
+    monkeypatch.setattr(speaker, "cached_speaker_model", lambda: speaker_model)
     args = ["--input_dir", str(tmp_path), "--asr_model_name", "base"]
     assert main(args) == 0
     assert asr_runtime.model_name == "base"
@@ -905,7 +912,7 @@ def test_speaker_target_only_preserves_reference_prototype_coverage(tmp_path, co
     write_triple(tmp_path, channels=1, sample_count=48000)
     core_runtime.vad_intervals = {marker: (Interval(0, 48000),) for marker in (1, 2, 3)}
     model = tmp_path / MODEL_NAME
-    monkeypatch.setattr(pipeline, "cached_speaker_model", lambda: model)
+    monkeypatch.setattr(speaker, "cached_speaker_model", lambda: model)
     args = ["--input_dir", str(tmp_path), "--metrics", "speaker_cosine"]
     assert main(args) == 0
     assert core_runtime.speaker_model_path == model
@@ -929,7 +936,7 @@ def test_speaker_cache_failure_fails_preflight(tmp_path, core_runtime, monkeypat
         """Simulate failed model provisioning before loading the extractor."""
         raise RuntimeError("Cannot cache WeSpeaker model")
 
-    monkeypatch.setattr(pipeline, "cached_speaker_model", fail_cache)
+    monkeypatch.setattr(speaker, "cached_speaker_model", fail_cache)
     assert main(["--input_dir", str(tmp_path), "--metrics", "speaker_cosine"]) == 1
     assert "Cannot cache WeSpeaker model" in caplog.text
     assert not core_runtime.loads
@@ -994,6 +1001,7 @@ def fake_cuda(monkeypatch):
     """Expose device discovery without importing PyTorch or touching a GPU."""
     device = MagicMock()
     device.__str__.return_value = "cuda:0"
+    device.type = "cuda"
     torch = SimpleNamespace(
         cuda=SimpleNamespace(is_available=Mock(return_value=True)), device=Mock(return_value=device)
     )
@@ -1038,6 +1046,42 @@ def test_cli_cuda_without_si_sdr_still_initializes_vad(tmp_path, core_runtime, f
     assert core_runtime.devices == {"vad": fake_cuda.device.return_value}
 
 
+def test_cli_cuda_wires_onnx_adapters_and_reports_providers(tmp_path, core_runtime, fake_cuda) -> None:
+    """The ONNX metric selections share the resolved device and report their providers."""
+    write_triple(tmp_path)
+    args = [
+        "--input_dir",
+        str(tmp_path),
+        "--metrics",
+        "dnsmos_p808",
+        "speaker_cosine",
+        "--speaker_model_path",
+        str(tmp_path / MODEL_NAME),
+    ]
+    assert main(args) == 0
+    assert core_runtime.devices == dict.fromkeys(("dnsmos_p808", "speaker", "vad"), "cpu")
+    assert main([*args, "--gpu"]) == 0
+    assert core_runtime.devices == dict.fromkeys(("dnsmos_p808", "speaker", "vad"), fake_cuda.device.return_value)
+    cpu, cuda = sorted(results_in(tmp_path), key=lambda result: result.configuration.parameters["vad"]["device"])
+    assert cuda.evaluation_id != cpu.evaluation_id
+    assert cuda.configuration.model_digests == cpu.configuration.model_digests
+    for metric in ("dnsmos_p808", "speaker_cosine"):
+        settings = cuda.configuration.parameters[metric]
+        assert settings["provider"] == "CUDAExecutionProvider"
+        assert settings["device"] == "cuda:0"
+
+
+def test_cli_missing_onnx_backend_fails_before_writing(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
+    """A requested CUDA ONNX backend reports missing runtime setup during preflight."""
+    write_triple(tmp_path)
+    monkeypatch.setattr(pipeline, "DnsmosP808", DnsmosP808)
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    assert main(["--input_dir", str(tmp_path), "--metrics", "dnsmos_p808", "--gpu"]) == 1
+    assert "DNSMOS could not import ONNX Runtime. Install onnxruntime-gpu" in caplog.text
+    assert not core_runtime.loads
+    assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
+
+
 def test_cli_cuda_unavailable_before_any_backends(tmp_path, core_runtime, fake_cuda, caplog, monkeypatch) -> None:
     """Fail before initializing any metric backend or writing reports."""
     write_triple(tmp_path)
@@ -1058,7 +1102,7 @@ def test_cli_cuda_rejects_pending_metric_backends(tmp_path, core_runtime, fake_c
     monkeypatch.setattr(pipeline, "WhisperAsr", asr)
     assert main(["--input_dir", str(tmp_path), "--gpu"]) == 1
     assert not core_runtime.loads
-    assert "CUDA support is pending for dnsmos_p808, speaker_cosine, ter" in caplog.text
+    assert "CUDA support is pending for ter" in caplog.text
     assert not list(tmp_path.glob("*.json")) and not list(tmp_path.glob("*.csv"))
 
 

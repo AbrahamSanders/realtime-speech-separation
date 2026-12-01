@@ -2,9 +2,13 @@
 
 import importlib.util
 import os
+import sys
+from contextlib import nullcontext
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -45,6 +49,101 @@ def test_speaker_cache_rejects_unverified_download(tmp_path: Path, monkeypatch: 
     with pytest.raises(RuntimeError, match="did not match the expected SHA-256"):
         speaker.cached_speaker_model()
     assert not any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+@pytest.fixture
+def fake_wespeaker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Expose the model interface with no ONNX Runtime or Torch dependency."""
+
+    def parse_device(value: str) -> MagicMock:
+        """Resolve the device type and ordinal and retain its string form."""
+        kind, _, index = value.partition(":")
+        result = MagicMock(type=kind, index=int(index) if index else None)
+        result.__str__.return_value = value
+        return result
+
+    class EPFail(Exception):
+        """Simulate ONNX Runtime's native provider exception."""
+
+    session = Mock()
+    session.get_inputs.return_value = [SimpleNamespace(name="feats", type="tensor(float)", shape=[1, "frames", 80])]
+    session.get_outputs.return_value = [SimpleNamespace(name="embs", type="tensor(float)", shape=[1, 256])]
+    session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    native = SimpleNamespace(
+        Fail=RuntimeError,
+        InvalidArgument=RuntimeError,
+        RuntimeException=RuntimeError,
+        EPFail=EPFail,
+        InvalidGraph=RuntimeError,
+        InvalidProtobuf=RuntimeError,
+        NoSuchFile=RuntimeError,
+        NotImplemented=RuntimeError,
+    )
+    runtime = SimpleNamespace(
+        __version__="test",
+        get_available_providers=Mock(return_value=session.get_providers.return_value),
+        preload_dlls=Mock(),
+        InferenceSession=Mock(return_value=session),
+    )
+    torch = SimpleNamespace(__version__="test", device=parse_device, as_tensor=MagicMock(), inference_mode=nullcontext)
+    kaldi = SimpleNamespace(fbank=MagicMock())
+    features = kaldi.fbank.return_value
+    features.__sub__.return_value = features
+    features.unsqueeze.return_value.numpy.return_value = np.zeros((1, 298, 80), dtype=np.float32)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torchaudio", SimpleNamespace(__version__="test"))
+    monkeypatch.setitem(sys.modules, "torchaudio.compliance.kaldi", kaldi)
+    monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
+    monkeypatch.setitem(sys.modules, "onnxruntime.capi", SimpleNamespace(onnxruntime_pybind11_state=native))
+    model = tmp_path / MODEL_NAME
+    model.write_bytes(b"test model")
+    return SimpleNamespace(model=model, runtime=runtime, session=session, torch=torch, ep_fail=EPFail)
+
+
+def test_wespeaker_cuda_provider_ordinal_and_runtime_failure(fake_wespeaker: SimpleNamespace) -> None:
+    """Request CUDA ordinal zero, pass CPU filterbanks, and surface a provider failure."""
+    fake = fake_wespeaker
+    extractor = WeSpeaker(fake.model, device="cuda:0")
+    fake.runtime.preload_dlls.assert_called_once_with()
+    fake.runtime.InferenceSession.assert_called_once_with(
+        str(fake.model), providers=[("CUDAExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
+    )
+    fake.session.disable_fallback.assert_called_once_with()
+    assert extractor.parameters["provider"] == "CUDAExecutionProvider"
+    assert extractor.parameters["device"] == "cuda:0"
+    fake.session.run.side_effect = fake.ep_fail("provider failed")
+    samples = np.ones(48000, dtype=np.float32)
+    assert extractor(samples) == (None, "failed", "speaker_backend_error: provider failed")
+    assert fake.torch.as_tensor.call_args.kwargs == {"device": "cpu"}
+    assert isinstance(fake.session.run.call_args.args[1]["feats"], np.ndarray)
+
+
+def test_wespeaker_cpu_uses_only_cpu_provider(fake_wespeaker: SimpleNamespace) -> None:
+    """Explicitly select CPU even with a CUDA-capable runtime."""
+    fake = fake_wespeaker
+    fake.session.get_providers.return_value = ["CPUExecutionProvider"]
+    extractor = WeSpeaker(fake.model)
+    fake.runtime.InferenceSession.assert_called_once_with(str(fake.model), providers=["CPUExecutionProvider"])
+    fake.runtime.preload_dlls.assert_not_called()
+    fake.runtime.get_available_providers.assert_not_called()
+    assert extractor.parameters["provider"] == "CPUExecutionProvider"
+    assert "device" not in extractor.parameters
+
+
+def test_wespeaker_cuda_rejects_fallback(fake_wespeaker: SimpleNamespace) -> None:
+    """Reject a CUDA-capable wheel whose WeSpeaker session only initializes CPU."""
+    fake_wespeaker.session.get_providers.return_value = ["CPUExecutionProvider"]
+    with pytest.raises(RuntimeError, match=r"WeSpeaker model at .* did not initialize CUDAExecutionProvider"):
+        WeSpeaker(fake_wespeaker.model, device="cuda:0")
+    fake_wespeaker.session.disable_fallback.assert_not_called()
+
+
+def test_wespeaker_cuda_rejects_missing_provider_before_provisioning(fake_wespeaker: SimpleNamespace) -> None:
+    """Explain a missing CUDA provider before resolving the default model."""
+    fake_wespeaker.runtime.get_available_providers.return_value = ["CPUExecutionProvider"]
+    with pytest.raises(RuntimeError, match="WeSpeaker requires ONNX Runtime CUDAExecutionProvider"):
+        WeSpeaker(device="cuda:0")
+    fake_wespeaker.runtime.InferenceSession.assert_not_called()
 
 
 @pytest.mark.metric_backend

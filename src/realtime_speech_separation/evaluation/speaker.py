@@ -4,15 +4,19 @@
 
 """Provision the WeSpeaker model and extract reference and separated embeddings."""
 
+from __future__ import annotations
+
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .audio import EVALUATION_SAMPLE_RATE
 from .model_cache import cache_verified_model
+from .onnx_backend import CPU_PROVIDER, CUDA_PROVIDER, CUDA_SETUP, load_onnxruntime, verify_cuda_session
 from .reporting import content_digest
 from .types import (
     IntervalResultStatus,
@@ -20,6 +24,9 @@ from .types import (
     ReferencePrototypeExtractionResult,
 )
 from .vad import ChannelSpeech
+
+if TYPE_CHECKING:
+    import torch
 
 MODEL_NAME = "voxblink2_samresnet34.onnx"
 MODEL_REVISION = "548e87a3fa9fb727a7d08d1387e1f710093c56dd"
@@ -49,28 +56,42 @@ class ReferencePrototype:
 
 
 class WeSpeaker:
-    """One offline CPU session for the multilingual VoxBlink2 SimAMResNet34 export."""
+    """One ONNX session for the multilingual VoxBlink2 SimAMResNet34 export."""
 
-    def __init__(self, model_path: Path) -> None:
-        """Fingerprint and validate the local variable-length ONNX model at preflight."""
+    def __init__(self, model_path: Path | None = None, *, device: str | torch.device = "cpu") -> None:
+        """Provision and validate the variable-length ONNX model at preflight."""
+        try:
+            import torch
+            import torchaudio
+            from torchaudio.compliance.kaldi import fbank
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(
+                f"Install compatible WeSpeaker PyTorch and TorchAudio runtimes with the eval extra: {exc}"
+            ) from exc
+
+        resolved_device = torch.device(device)
+        use_cuda = resolved_device.type == "cuda"
+        ort = load_onnxruntime("WeSpeaker", cuda=use_cuda)
+        from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
+
+        model_path = cached_speaker_model() if model_path is None else model_path.expanduser()
         try:
             self.model_digest = content_digest(model_path)
         except OSError as exc:
             raise RuntimeError(f"Cannot read WeSpeaker model at {model_path}: {exc}") from exc
 
-        try:
-            import onnxruntime as ort
-            import torch
-            import torchaudio
-            from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
-            from torchaudio.compliance.kaldi import fbank
-        except (ImportError, OSError) as exc:
-            raise RuntimeError(f"Install compatible runtimes with the eval extra: {exc}") from exc
-
         self._torch = torch
         self._fbank = fbank
-        self._runtime_errors = (RuntimeError, ort_errors.Fail, ort_errors.InvalidArgument, ort_errors.RuntimeException)
-        provider = "CPUExecutionProvider"
+        self._runtime_errors = (
+            RuntimeError,
+            ort_errors.Fail,
+            ort_errors.InvalidArgument,
+            ort_errors.RuntimeException,
+            ort_errors.EPFail,
+        )
+        providers = (
+            [(CUDA_PROVIDER, {"device_id": resolved_device.index}), CPU_PROVIDER] if use_cuda else [CPU_PROVIDER]
+        )
         model_errors = (
             *self._runtime_errors,
             ort_errors.InvalidGraph,
@@ -79,9 +100,11 @@ class WeSpeaker:
             ort_errors.NotImplemented,
         )
         try:
-            self._session = ort.InferenceSession(str(model_path), providers=[provider])
+            self._session = ort.InferenceSession(str(model_path), providers=providers)
         except model_errors as exc:
-            raise RuntimeError(f"Cannot load WeSpeaker model at {model_path}: {exc}") from exc
+            setup = f". {CUDA_SETUP}" if use_cuda else ""
+            raise RuntimeError(f"Cannot load WeSpeaker model at {model_path}: {exc}{setup}") from exc
+        provider = verify_cuda_session(self._session, f"WeSpeaker model at {model_path}") if use_cuda else CPU_PROVIDER
 
         # Require the official export's interface, including its dynamic time axis.
         inputs, outputs = self._session.get_inputs(), self._session.get_outputs()
@@ -130,6 +153,8 @@ class WeSpeaker:
             "reference_average": "equal_weight_raw_embeddings",
             "score": "raw_cosine",
         }
+        if use_cuda:
+            self.parameters["device"] = str(resolved_device)
 
     def __call__(
         self, samples: NDArray[np.float32]

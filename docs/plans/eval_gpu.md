@@ -1,7 +1,7 @@
 # Optional GPU support for the evaluation CLI implementation plan
 
-Stage 1 is implemented, verified, and reviewed. Resume with
-[Stage 2 — Enable CUDA sessions for DNSMOS and WeSpeaker](#stage-2--enable-cuda-sessions-for-dnsmos-and-wespeaker).
+Stages 1 and 2 are implemented. Resume with
+[Stage 3 — Enable CUDA Whisper for TER](#stage-3--enable-cuda-whisper-for-ter).
 
 ## Objective and scope
 
@@ -13,7 +13,7 @@ The scheduler, container, or caller controls which device that is through
 [CUDA device enumeration](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices)
 
 ```bash
-CUDA_VISIBLE_DEVICES=2 rtss.eval --input_dir eval_inputs --gpu
+CUDA_VISIBLE_DEVICES=2 rtss.eval --input_dir eval_inputs --gpu --metrics core dnsmos_p808 speaker_cosine
 ```
 
 Build on the [evaluation CLI](eval_cli.md) and [zero-configuration evaluation](eval_zero_config.md)
@@ -122,7 +122,7 @@ target reference, the median of five warmed VAD calls was 0.318 s on CPU and
   Use `onnxruntime` for CPU or `onnxruntime-gpu` for CUDA. Both expose
   `CPUExecutionProvider` when the wheel imports successfully. Report a
   missing or unloadable ONNX runtime during preflight for the affected metric.
-  [ONNX Runtime installation](https://onnxruntime.ai/docs/install/) · [Wheel import regression and fix](https://github.com/microsoft/onnxruntime/issues/29500)
+  [ONNX Runtime installation](https://onnxruntime.ai/docs/install/)
 - Add a managed CUDA environment definition for Linux x86-64, glibc 2.39 or
   newer, and Python 3.12. Use the managed CPU setup's prebuilt PESQ and
   speequal packages. Provision CUDA builds of PyTorch and TorchAudio and
@@ -157,6 +157,77 @@ CPU and CUDA environments. Verify CPU scoring with the GPU wheel
 on a host without an available GPU and CUDA scoring on a GPU host. Use ONNX
 Runtime profiling on demand to verify CUDA kernels run in both DNSMOS sessions
 and the WeSpeaker session.
+
+**Implementation notes**
+
+- Stage 2 enables `--gpu --metrics core dnsmos_p808 speaker_cosine` and other
+  selections that omit `ter`. The default `all` selection includes TER and
+  requires CPU until Stage 3. PESQ, STOI, ViSQOL, and speech activity counts
+  run on CPU for either mode.
+- The ONNX adapters verify that CUDA is the first provider on each session and
+  disable session-wide fallback. ONNX Runtime can still place individual graph
+  operations on CPU. DNSMOS uses the TorchMetrics session cache with the same
+  model paths, indexed device, and thread setting during preflight and scoring.
+  The checked runtime accepts its CUDA `OrtValue` feeds directly.
+- CUDA reports record `cuda:0` and `CUDAExecutionProvider` for both adapters.
+  CPU settings keep their existing shape. DNSMOS reads the ONNX Runtime version
+  from the import shared by both wheels.
+
+**Checks**
+
+Ruff lint and formatting, `git diff --check`, and pytest passed in `audio`
+(285 passed, 11 skipped). Fresh managed CPU and CUDA environments both passed
+`python -m pip check` on Python 3.12.16 with ONNX Runtime 1.32.0. The CUDA
+environment used PyTorch 2.15.0+cu132, TorchAudio 2.11.1+cu132, and TorchMetrics
+1.9.0.
+
+The ONNX profiling test passed with the managed CUDA environment on an H200 NVL
+exposed as `cuda:0`. It verified that both DNSMOS sessions accepted CUDA
+`OrtValue` feeds and that all three ONNX sessions executed CUDA kernels.
+Run it on demand in an environment with pytest, the two DNSMOS models already
+cached, and the WeSpeaker model in the specified assets directory.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 RTSS_TEST_EVAL_ONNX_CUDA=1 RTSS_WESPEAKER_TEST_ASSETS=/path/to/assets \
+  python -m pytest tests/test_evaluation_onnx_cuda.py
+```
+
+The managed CUDA environment evaluated a temporary copy of the dev-set triple
+for `CallHome_jpn/2234/target_channel_1/100.wav` with
+`--metrics core dnsmos_p808 speaker_cosine`. CPU scoring used the GPU wheel with
+`CUDA_VISIBLE_DEVICES=-1`. CPU and CUDA runs scored the same three intervals for
+each ONNX metric. The largest absolute differences were 0.000053 P.808 MOS
+and 0.000080 cosine. The reports shared model digests, used distinct evaluation
+IDs, and were reused on repeat runs. The managed CPU environment also reused
+the CPU result produced by the GPU wheel.
+
+#### Managed CUDA install
+
+From the repository root on Linux x86-64 with glibc 2.39 or newer, use a
+Conda installation configured for conda-forge, such as Miniforge. The host
+needs an NVIDIA driver compatible with CUDA 13.
+[NVIDIA CUDA compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)
+
+```bash
+conda env create --file environment.eval-gpu.yml
+conda activate rtss-eval-gpu
+CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu --metrics core dnsmos_p808 speaker_cosine
+```
+
+The managed CUDA file uses the Linux PyPI CUDA 13 builds of PyTorch and
+TorchAudio with the CUDA and cuDNN libraries supplied by the PyTorch and
+`onnxruntime-gpu` wheel dependencies. It installs the same prebuilt PESQ and
+speequal packages as the managed CPU file.
+[CUDA environment](../../environment.eval-gpu.yml) ·
+[CPU environment](../../environment.eval.yml)
+
+For self-managed installations, use the same `.[eval]` extra and install
+exactly one ONNX Runtime wheel when using DNSMOS or WeSpeaker.
+
+- For CPU, run `python -m pip install 'onnxruntime>=1.20.1'`.
+- For CUDA 13, use compatible CUDA builds of PyTorch and TorchAudio and run
+  `python -m pip install 'onnxruntime-gpu[cuda,cudnn]>=1.32'`.
+  [CUDA library compatibility](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
 
 ### Stage 3 — Enable CUDA Whisper for TER
 

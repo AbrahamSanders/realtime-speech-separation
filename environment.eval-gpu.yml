@@ -1,0 +1,14 @@
+name: rtss-eval-gpu
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - pesq>=0.0.4
+  - pip:
+      - --only-binary=pesq,speequal
+      - -e .[eval]
+      - torch>=2.13
+      - onnxruntime-gpu[cuda,cudnn]>=1.32
+      - speequal>=3.3.3.post1

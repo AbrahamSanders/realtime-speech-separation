@@ -1,5 +1,6 @@
 """Metric adapter contracts with fake runtimes and opt-in native smoke tests."""
 
+import builtins
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from hashlib import sha256
 from http.client import IncompleteRead
 from importlib.resources import files
@@ -358,10 +360,27 @@ def fake_dnsmos(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_runtime: N
         deep_noise_suppression_mean_opinion_score=Mock(return_value=np.array([3.5, 1, 2, np.nan])),
         _cached_load_session=Mock(),
     )
-    monkeypatch.setattr(sys.modules["torch"], "device", str, raising=False)
+
+    class Device(str):
+        """Provide a hashable Torch-style device without importing PyTorch."""
+
+        @property
+        def type(self) -> str:
+            """Return the device type before any ordinal."""
+            return self.partition(":")[0]
+
+    runtime = SimpleNamespace(
+        __version__="test-onnx-module",
+        get_available_providers=Mock(return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]),
+        preload_dlls=Mock(),
+    )
+    monkeypatch.setattr(sys.modules["torch"], "device", Device, raising=False)
+    monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
     monkeypatch.setitem(sys.modules, "onnxruntime.capi", SimpleNamespace(onnxruntime_pybind11_state=native))
     monkeypatch.setitem(sys.modules, "torchmetrics.functional.audio", SimpleNamespace(dnsmos=backend))
-    return SimpleNamespace(model_dir=model_dir, models=models, native=native, backend=backend, download=download)
+    return SimpleNamespace(
+        model_dir=model_dir, models=models, native=native, backend=backend, download=download, runtime=runtime
+    )
 
 
 def test_dnsmos_first_run_provisions_both_assets_and_reuses_offline(fake_dnsmos: SimpleNamespace) -> None:
@@ -401,7 +420,10 @@ def test_dnsmos_selects_p808_and_passes_complete_utterance(fake_dnsmos: SimpleNa
     assert adapter.model_digests == {
         f"dnsmos/{name}": sha256(name.encode()).hexdigest() for name in ("model_v8.onnx", "sig_bak_ovr.onnx")
     }
-    assert adapter.versions == {"torchmetrics": "test", "onnxruntime": "test", "requests": "test"}
+    assert adapter.versions == {"torchmetrics": "test", "onnxruntime": "test-onnx-module", "requests": "test"}
+    fake_dnsmos.runtime.preload_dlls.assert_not_called()
+    fake_dnsmos.runtime.get_available_providers.assert_not_called()
+    assert "provider" not in adapter.parameters
     assert adapter.parameters["min_active_samples"] == 48000
     call = backend.deep_noise_suppression_mean_opinion_score
     short = np.ones(47999, dtype=np.float32)
@@ -415,7 +437,95 @@ def test_dnsmos_selects_p808_and_passes_complete_utterance(fake_dnsmos: SimpleNa
         assert prediction.dtype == np.float32
         assert prediction.flags.c_contiguous
         np.testing.assert_array_equal(prediction, samples)
-        assert call.call_args.kwargs == {"personalized": False, "device": "cpu", "cache_session": True}
+        assert call.call_args.kwargs == {
+            "personalized": False,
+            "device": "cpu",
+            "num_threads": None,
+            "cache_session": True,
+        }
+
+
+def test_dnsmos_cuda_scores_with_preflight_sessions(fake_dnsmos: SimpleNamespace, monkeypatch) -> None:
+    """Scoring uses the cached indexed CUDA sessions even after another pipeline preflights."""
+    backend = fake_dnsmos.backend
+    device_type = sys.modules["torch"].device
+    device = device_type("cuda:0")
+    paths = tuple(str(fake_dnsmos.model_dir / name) for name in fake_dnsmos.models)
+    created_sessions = []
+
+    @lru_cache
+    def load_session(path, device, threads):
+        """Simulate TorchMetrics caching by its exact session arguments."""
+        if device.type == "cuda":
+            fake_dnsmos.runtime.preload_dlls.assert_called_once_with()
+        providers = (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"] if device.type == "cuda" else ["CPUExecutionProvider"]
+        )
+        session = Mock()
+        session.get_providers.return_value = providers
+        created_sessions.append((path, device, threads, session))
+        return session
+
+    def score(prediction, sample_rate, *, personalized, device, cache_session, num_threads):
+        """Simulate TorchMetrics looking up and running each verified session."""
+        assert prediction.dtype == np.float32
+        assert sample_rate == 16000
+        assert not personalized and cache_session
+        assert type(device) is str
+        for path in paths:
+            session = load_session(path, device_type(device), num_threads)
+            assert session.disable_fallback.called
+        return np.array([3.5, 1, 2, 3])
+
+    monkeypatch.setattr(backend, "_cached_load_session", load_session)
+    monkeypatch.setattr(backend, "deep_noise_suppression_mean_opinion_score", score)
+    adapter = metrics.DnsmosP808(device=device)
+    assert [(path, device, threads) for path, device, threads, _ in created_sessions] == [
+        (path, "cuda:0", None) for path in paths
+    ]
+    assert adapter.parameters["device"] == "cuda:0"
+    assert adapter.parameters["provider"] == "CUDAExecutionProvider"
+    samples = np.ones(48000, dtype=np.float32)
+    assert adapter(samples) == metrics.MetricScore("scored", 3.5)
+    assert load_session.cache_info().misses == 2
+
+    metrics.DnsmosP808()
+    assert adapter(samples) == metrics.MetricScore("scored", 3.5)
+    assert load_session.cache_info().misses == 4
+
+
+@pytest.mark.parametrize("fallback_index", [0, 1])
+def test_dnsmos_cuda_rejects_fallback_on_either_model(fake_dnsmos: SimpleNamespace, fallback_index: int) -> None:
+    """Both models must initialize CUDA before the adapter can score."""
+    cuda, cpu = Mock(), Mock()
+    cuda.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    cpu.get_providers.return_value = ["CPUExecutionProvider"]
+    sessions = [cuda, cuda]
+    sessions[fallback_index] = cpu
+    fake_dnsmos.backend._cached_load_session.side_effect = sessions
+    model = tuple(fake_dnsmos.models)[fallback_index]
+    with pytest.raises(RuntimeError, match=rf"DNSMOS model at .*{model} did not initialize CUDAExecutionProvider"):
+        metrics.DnsmosP808(device="cuda:0")
+    assert cuda.disable_fallback.call_count == fallback_index
+    cpu.disable_fallback.assert_not_called()
+
+
+def test_dnsmos_reports_unloadable_runtime(fake_dnsmos: SimpleNamespace, monkeypatch) -> None:
+    """Identify the missing shared library and the wheel choices before downloading models."""
+    original_import = builtins.__import__
+
+    def failing_import(name, *args, **kwargs):
+        """Simulate an ONNX wheel with an unavailable native dependency."""
+        if name == "onnxruntime":
+            raise OSError("missing shared library")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", failing_import)
+    with pytest.raises(
+        RuntimeError, match=r"DNSMOS could not import ONNX Runtime.*onnxruntime-gpu.*missing shared library"
+    ):
+        metrics.DnsmosP808()
+    fake_dnsmos.download.assert_not_called()
 
 
 @pytest.mark.parametrize("old_contents", [None, b"invalid model"])
@@ -511,6 +621,8 @@ def test_dnsmos_native_failures_and_nonfinite_p808(fake_dnsmos: SimpleNamespace)
     assert adapter(samples) == metrics.MetricScore("failed", reason="nonfinite_score")
     call.side_effect = fake_dnsmos.native.Fail("scoring failed")
     assert adapter(samples) == metrics.MetricScore("failed", reason="dnsmos_backend_error: scoring failed")
+    call.side_effect = fake_dnsmos.native.EPFail("provider failed")
+    assert adapter(samples) == metrics.MetricScore("failed", reason="dnsmos_backend_error: provider failed")
     call.side_effect = TypeError("unexpected bug")
     with pytest.raises(TypeError, match="unexpected bug"):
         adapter(samples)

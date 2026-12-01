@@ -76,10 +76,13 @@ ships with its package.
 [Stage 5 validation](docs/plans/eval_zero_config.md#stage-5--verify-and-document-the-first-run-workflow)
 
 For a self-managed `.[eval]` install, supply a compatible speequal wheel for
-ViSQOL. If pip builds PESQ from PyPI, it needs a C compiler and Python
+ViSQOL. For DNSMOS or WeSpeaker, install exactly one ONNX Runtime distribution.
+Use `onnxruntime` for CPU or `onnxruntime-gpu` for CUDA. The GPU wheel also
+supports CPU evaluation. If pip builds PESQ from PyPI, it needs a C compiler and Python
 development headers.
 [PESQ build notes](docs/plans/eval_cli.md#stage-5--add-pesq) ·
-[ViSQOL wheel notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol)
+[ViSQOL wheel notes](docs/plans/eval_zero_config.md#stage-2--use-speequal-for-visqol) ·
+[CUDA install and ONNX Runtime setup](docs/plans/eval_gpu.md#managed-cuda-install)
 
 ## Usage
 
@@ -120,7 +123,16 @@ are unnecessary. Channels keep their target/residual assignment, and evaluation
 supports target-only output. Evaluation resamples the audio to 16 kHz. The three
 files must already be aligned and must have equal lengths of at least one second
 after resampling.
-[CUDA for Silero VAD and SI-SDR](docs/plans/eval_gpu.md#stage-1--add-the-cli-flag-and-place-the-pytorch-workloads)
+
+Use `--gpu` with a selection that omits `ter` to run Silero VAD, SI-SDR,
+DNSMOS, and WeSpeaker on the first visible CUDA device. Set
+`CUDA_VISIBLE_DEVICES` to choose which GPU the process sees first.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 rtss.eval --input_dir eval_inputs --gpu --metrics core dnsmos_p808 speaker_cosine
+```
+
+[CUDA install and supported metrics](docs/plans/eval_gpu.md#managed-cuda-install)
 
 #### Reports and dataset selections
 

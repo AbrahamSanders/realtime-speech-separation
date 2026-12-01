@@ -15,7 +15,7 @@ from .asr import DEFAULT_ASR_MODEL_NAME, AsrBackendError, WhisperAsr
 from .audio import MIN_RECORDING_SECONDS, AudioTriple, load_audio_triple
 from .metrics import DnsmosP808, MetricScore, Pesq, SiSdr, SpeakerCosine, Stoi, Ter, Visqol, centered_zero_energy
 from .reporting import compatible_result, content_digest, evaluation_identity, result_path, write_result
-from .speaker import MODEL_NAME, ReferencePrototype, WeSpeaker, cached_speaker_model
+from .speaker import MODEL_NAME, ReferencePrototype, WeSpeaker
 from .types import (
     ALL_METRICS,
     IMPROVEMENT_METRICS,
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 CORE_METRICS: tuple[Metric, ...] = ("si_sdri", "overlap_si_sdri", "activity", "stoi", "stoii")
-_PENDING_CUDA_METRICS = {"dnsmos_p808", "speaker_cosine", "ter"}
 METRIC_FAMILIES = {
     "si_sdri": "si_sdr",
     "overlap_si_sdri": "si_sdr",
@@ -120,11 +119,9 @@ def create_pipeline(
     device: str | torch.device = "cpu"
     if gpu:
         device = _cuda_device()
-        pending_metrics = _PENDING_CUDA_METRICS.intersection(metrics)
-        if pending_metrics:
-            pending = ", ".join(sorted(pending_metrics))
+        if "ter" in metrics:
             raise EvaluationUnavailableError(
-                f"CUDA support is pending for {pending}. Use CPU mode for these metrics, or use --gpu with --metrics core."
+                "CUDA support is pending for ter. Use CPU mode for TER or select metrics that omit ter."
             )
     adapters: dict[str, IntervalAdapter] = {}
     speaker_extractor = None
@@ -136,8 +133,7 @@ def create_pipeline(
             asr_adapter = WhisperAsr(asr_model_name, asr_language)
             ter_adapter = Ter()
         if "speaker_cosine" in metrics:
-            model_path = cached_speaker_model() if speaker_model_path is None else speaker_model_path.expanduser()
-            speaker_extractor = WeSpeaker(model_path)
+            speaker_extractor = WeSpeaker(speaker_model_path, device=device)
             adapters["speaker_cosine"] = SpeakerCosine(speaker_extractor)
         families = {METRIC_FAMILIES[name] for name in metrics if name in METRIC_FAMILIES}
         factories = {
@@ -145,7 +141,7 @@ def create_pipeline(
             "stoi": Stoi,
             "pesq": Pesq,
             "visqol": Visqol,
-            "dnsmos_p808": DnsmosP808,
+            "dnsmos_p808": partial(DnsmosP808, device=device),
         }
         for family in sorted(families - adapters.keys()):
             adapter = factories[family]()

@@ -9,4 +9,5 @@ dependencies:
   - pip:
       - --only-binary=pesq,speequal
       - -e .[eval]
+      - onnxruntime>=1.20.1
       - speequal>=3.3.3.post1
