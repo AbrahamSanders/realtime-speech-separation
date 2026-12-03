@@ -3,19 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import logging
-import subprocess
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-import numpy as np
 import soundfile as sf
 from baseline_utils import get_mixture_enrollment_pairs
 from enrollment_matching import EnrollmentMatcher, enrollment_matching_log_path
-from numpy.typing import NDArray
 
 from realtime_speech_separation.evaluation.reporting import content_digest
 from realtime_speech_separation.utils.cli_utils import write_inference_args
@@ -26,6 +21,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 MAX_SECONDS = 120
 BUCKET_SECONDS = 10
+DEFAULT_MODEL = "higurashi-ai/FastDialogueSidon"
 _BUNDLE_FILES = (
     "config.json",
     "encoder/config.json",
@@ -38,18 +34,22 @@ _BUNDLE_FILES = (
 )
 
 
-def _upstream_source(package: Path) -> dict[str, object]:
-    """Identify the editable upstream checkout and fingerprint the imported Python sources."""
-    git = ["git", "-C", str(package)]
+def _resolve_model(model_path: str) -> tuple[Path, dict[str, object]]:
+    """Return the local bundle path and the provenance of its downloaded or local files."""
+    local_path = Path(model_path).expanduser()
+    if local_path.is_dir():
+        digests = {name: content_digest(local_path / name) for name in _BUNDLE_FILES}
+        return local_path, {"bundle_sha256": digests}
+
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import HfHubHTTPError
+
     try:
-        subprocess.run([*git, "ls-files", "--error-unmatch", "--", "runtime.py"], capture_output=True, check=True)
-        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(
-            "Install the official FastDialogueSidon triton directory from a Git checkout with pip -e"
-        ) from exc
-    digests = {str(path.relative_to(package)): content_digest(path) for path in sorted(package.rglob("*.py"))}
-    return {"repository": "higurashi-ai/FastDialogueSidon", "commit": revision, "source_sha256": digests}
+        snapshot = snapshot_download(model_path, allow_patterns=list(_BUNDLE_FILES))
+    except HfHubHTTPError as exc:
+        raise RuntimeError(f"Cannot download model {model_path}: {exc}") from exc
+    bundle = Path(snapshot)
+    return bundle, {"repo_id": model_path, "revision": bundle.name}
 
 
 def _validate_mixture(mixture: str) -> None:
@@ -61,21 +61,6 @@ def _validate_mixture(mixture: str) -> None:
         raise ValueError(f"Mixture exceeds {MAX_SECONDS} seconds ({info.frames} frames at {info.samplerate} Hz)")
 
 
-def _save_native_tracks(wav: Path, pcm: NDArray[np.int16]) -> None:
-    """Use the upstream mono WAV writer, then interleave its two native PCM tracks."""
-    from fds_triton.runtime import write_wav_int16
-
-    left_path, right_path = wav.parent / "spk0.wav", wav.parent / "spk1.wav"
-    write_wav_int16(left_path, pcm[0])
-    write_wav_int16(right_path, pcm[1])
-    left, rate = sf.read(left_path, dtype="int16")
-    right, right_rate = sf.read(right_path, dtype="int16")
-    if rate != right_rate or left.shape != right.shape or left.ndim != 1:
-        raise ValueError("Native speaker tracks must be mono with matching rates and frame counts")
-    stereo = np.column_stack((left, right))
-    sf.write(wav, stereo, rate, subtype="PCM_16")
-
-
 def _run_pair(
     pipe: TritonPipeline,
     matcher: EnrollmentMatcher,
@@ -83,12 +68,10 @@ def _run_pair(
     enrollment: Path,
     output: Path,
     seed: int,
-    args_record: Path,
-    overwrite: bool,
 ) -> None:
-    """Separate, match, and publish both files for one validated mixture."""
+    """Separate one mixture and save its stereo WAV and enrollment matching log."""
     import torch
-    from fds_triton.runtime import load_waveform
+    from fds_triton.runtime import OUT_RATE, load_waveform
 
     # Reset the RNG before the upstream pipeline draws the window's noise.
     waveform = load_waveform(mixture)
@@ -96,22 +79,16 @@ def _run_pair(
     audio = pipe.separate(waveform)
     pcm = (audio.clamp(-1, 1) * 32767).to(torch.int16).cpu().numpy()
 
-    # Keep intermediate WAVs out of discovery and preserve complete previous runs on inference failure.
+    # Interleave the native tracks and invalidate any old log before updating the WAV.
+    stereo = pcm.T
     matching_log = enrollment_matching_log_path(output)
-    with TemporaryDirectory(dir=output.parent, prefix=f".{output.stem}.") as directory:
-        staged = Path(directory) / output.name
-        _save_native_tracks(staged, pcm)
-        matcher.match(staged, enrollment)
-
-        # Serialize publication for this inference hash and publish the matching log last.
-        with args_record.open("rb+") as record:
-            fcntl.flock(record, fcntl.LOCK_EX)
-            if not overwrite and output.is_file() and matching_log.is_file():
-                return
-            matching_log.unlink(missing_ok=True)
-            staged.replace(output)
-            staged_log = enrollment_matching_log_path(staged)
-            staged_log.replace(matching_log)
+    matching_log.unlink(missing_ok=True)
+    try:
+        sf.write(output, stereo, OUT_RATE, subtype="PCM_16")
+        matcher.match(output, enrollment)
+    except Exception:
+        output.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,7 +97,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input_dir", type=Path, required=True, help="Root of the mixture and enrollment tree.")
     parser.add_argument("--input_filter", nargs="+", help="Case-insensitive substrings of mixture paths.")
     parser.add_argument("--overwrite", action="store_true", help="Regenerate existing outputs for the same settings.")
-    parser.add_argument("--bundle", type=Path, default=Path("weights"), help="FastDialogueSidon weights bundle.")
+    parser.add_argument(
+        "--model_path", default=DEFAULT_MODEL, help=f"Local bundle directory or Hub ID ({DEFAULT_MODEL})."
+    )
     parser.add_argument("--seed", type=int, default=42, help="PyTorch seed reset for each mixture (default 42).")
     args = parser.parse_args(argv)
     if not args.input_dir.is_dir():
@@ -152,8 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         import torch
         from fds_triton import runtime
 
-        upstream_path = Path(runtime.__file__).resolve().parent
-        bundle = args.bundle.expanduser().resolve()
+        bundle, model_provenance = _resolve_model(args.model_path)
         try:
             torchcodec_version = version("torchcodec")
         except PackageNotFoundError:
@@ -161,8 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         settings = {
             "baseline": "FastDialogueSidon",
             "checkpoint": "FastDialogueSidon",
-            "upstream": _upstream_source(upstream_path),
-            "bundle_sha256": {name: content_digest(bundle / name) for name in _BUNDLE_FILES},
+            "upstream_version": version("fds-triton"),
+            "model": model_provenance,
             "backend": "triton",
             "backend_versions": {
                 **{name: version(name) for name in ("torch", "triton", "torchaudio", "transformers", "safetensors")},
@@ -185,7 +163,6 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     pipe = None
-    args_record = args.input_dir / f"args_{inference_hash}.json"
     for mixture, enrollment in valid_pairs:
         output = mixture.with_name(f"{mixture.stem}_separated_{inference_hash}.wav")
         matching_log = enrollment_matching_log_path(output)
@@ -199,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                 logger.error("Cannot load FastDialogueSidon on CUDA: %s", exc)
                 return 1
         try:
-            _run_pair(pipe, matcher, mixture, enrollment, output, args.seed, args_record, args.overwrite)
+            _run_pair(pipe, matcher, mixture, enrollment, output, args.seed)
         except (AssertionError, ImportError, OSError, RuntimeError, ValueError) as exc:
             logger.error("%s: %s", mixture, exc)
             failed = True

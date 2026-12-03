@@ -3,7 +3,6 @@
 import json
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import librosa
 import numpy as np
@@ -47,7 +46,9 @@ class EnrollmentMatcher:
             "tie_break": "left",
         }
 
-    def _unit_embedding(self, samples: NDArray[np.float64], sample_rate: int, label: str) -> NDArray[np.float64] | None:
+    def _unit_embedding(
+        self, samples: NDArray[np.float32] | NDArray[np.float64], sample_rate: int, label: str
+    ) -> NDArray[np.float64] | None:
         """Embed a whole mono channel or return None for exact digital silence."""
         if not samples.size or not np.isfinite(samples).all():
             raise ValueError(f"{label} has empty or nonfinite audio")
@@ -73,21 +74,21 @@ class EnrollmentMatcher:
         Raise on unreadable or unusable audio, two silent channels, or embedding
         errors. Swapping preserves the WAV's sample rate, frame count and subtype.
         """
-        with sf.SoundFile(separated_wav) as source:
-            if source.channels != 2 or source.format not in ("WAV", "WAVEX", "RF64"):
-                raise ValueError(f"Expected a two-channel WAV at {separated_wav}")
-            rate, wav_format, subtype = source.samplerate, source.format, source.subtype
-            samples = source.read(dtype="float64")
+        info = sf.info(separated_wav)
+        if info.channels != 2 or info.format not in ("WAV", "WAVEX", "RF64"):
+            raise ValueError(f"Expected a two-channel WAV at {separated_wav}")
+        # Keep the precision of PCM32 and double-precision samples when swapping channels.
+        dtype = np.float64 if info.subtype in ("PCM_32", "DOUBLE") else np.float32
+        samples, rate = librosa.load(separated_wav, sr=None, mono=False, dtype=dtype)
 
         # Embed the full enrollment and each original channel using the same frontend.
-        enrollment_samples, enrollment_rate = sf.read(enrollment, dtype="float64", always_2d=True)
-        enrollment_mono = enrollment_samples.mean(axis=1)
+        enrollment_mono, enrollment_rate = librosa.load(enrollment, sr=None, mono=True, dtype=np.float32)
         target = self._unit_embedding(enrollment_mono, enrollment_rate, f"enrollment {enrollment}")
         if target is None:
             raise ValueError(f"Enrollment is silent: {enrollment}")
         scores = {}
         for channel, name in enumerate(("left", "right")):
-            embedding = self._unit_embedding(samples[:, channel], rate, f"{name} channel of {separated_wav}")
+            embedding = self._unit_embedding(samples[channel], rate, f"{name} channel of {separated_wav}")
             cosine = None if embedding is None else np.dot(target, embedding)
             scores[name] = None if cosine is None else float(np.clip(cosine, -1.0, 1.0))
 
@@ -101,13 +102,13 @@ class EnrollmentMatcher:
             "swapped": swapped,
         }
 
-        # Prepare both files before replacing the WAV or publishing the log.
+        # Record completion only after the WAV has its final channel order.
         matching_log = enrollment_matching_log_path(separated_wav)
-        with TemporaryDirectory(dir=separated_wav.parent, prefix=f".{separated_wav.stem}.") as staging:
-            staged_log = Path(staging) / matching_log.name
-            staged_log.write_text(json.dumps(record, indent=4, allow_nan=False) + "\n", encoding="utf-8")
-            if swapped:
-                staged_wav = Path(staging) / separated_wav.name
-                sf.write(staged_wav, samples[:, ::-1], rate, format=wav_format, subtype=subtype)
-                staged_wav.replace(separated_wav)
-            staged_log.replace(matching_log)
+        if swapped:
+            stereo = samples[::-1].T
+            sf.write(separated_wav, stereo, rate, format=info.format, subtype=info.subtype)
+        try:
+            matching_log.write_text(json.dumps(record, indent=4, allow_nan=False) + "\n", encoding="utf-8")
+        except OSError:
+            matching_log.unlink(missing_ok=True)
+            raise

@@ -10,8 +10,13 @@ Each baseline model should be cloned from its official repository and set up acc
 Install the core `realtime-speech-separation` package without extras. No unit tests of baseline system setup or inference are needed.
 
 A script to run inference using the baseline on the mixture + enrollment pairs under an input directory shall go into the `scripts/baselines` directory.
+Provide a companion `<baseline>_setup.sh` in the same directory. It must create
+a dedicated Conda environment, clone the official repository, install the
+baseline dependencies and the core RTSS package, and show how to run inference
+in that environment.
 
-For example, to run inference using the `FastDialogueSidon` baseline on the pairs under `output/eval/dataset_magicodec_131k_60s_dev_metadata`, we would run:
+For example, run `bash scripts/baselines/fastdialoguesidon_setup.sh` and use the
+environment it creates to run FastDialogueSidon on the evaluation pairs.
 
 ```bash
 python scripts/baselines/fastdialoguesidon.py \

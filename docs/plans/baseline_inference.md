@@ -8,6 +8,9 @@ Add four entry points under `scripts/baselines/` for FastDialogueSidon,
 DialogueSidon2, Kezek, and WeSep Real-TSE. Run each in its own environment with
 its official inference pipeline on the default CUDA device. WeSep exposes both
 the causal and non-causal checkpoints through one entry point.
+Provide one `<baseline>_setup.sh` alongside each inference script to create the
+environment, clone upstream, install the baseline dependencies and RTSS, and
+print the inference command. Add each setup script in its baseline's stage.
 [Baseline specification](../evaluation-baselines.md)
 
 Discover mixture and enrollment audio recursively and write a separated WAV next
@@ -47,9 +50,10 @@ and verification results in that stage's implementation notes.
 
 ## Libraries and resources
 
-Clone each official repository outside the input tree and record the upstream
-commit, weights revision or digest, and working Python/CUDA setup. Use a fresh
-environment per baseline, starting with Python 3.12, and install RTSS with
+Have each setup script clone the official repository outside the input tree
+and create a dedicated Conda environment, starting with Python 3.12.
+Record the upstream package version, weights revision or digest, and working
+Python/CUDA setup. Have each script install RTSS with
 `python -m pip install -e .` from the RTSS root. Use the upstream runtime
 dependencies and install the matching backend only in the duplex environments.
 Keep RTSS extras and backend dependencies out of the base package.
@@ -125,13 +129,16 @@ as it lands.
   on exact ties. Record `null` for a silent output channel and use the other
   channel if it has a valid score. Fail the pair for unusable enrollment, no
   valid score, or embedding errors.
-- Add `fastdialoguesidon.py` with the upstream Triton loader, inference
-  pipeline, and native writer. Validate the original duration at or below
-  120 seconds before loading, because the upstream loader can truncate longer
-  inputs. Wire `--seed` to the runtime RNG before each selected pair so resumed
+- Add `fastdialoguesidon.py` with the upstream Triton loader and inference
+  pipeline. Interleave the native PCM tracks in memory. Validate the original
+  duration at or below 120 seconds before loading, because the upstream loader
+  can truncate longer inputs. Wire `--seed` to the runtime RNG before each selected pair so resumed
   and filtered runs can reproduce the same per-pair seed.
   [Reference runner](https://github.com/higurashi-ai/FastDialogueSidon/blob/main/triton/scripts/run.py) ·
   [Triton runtime](https://raw.githubusercontent.com/higurashi-ai/FastDialogueSidon/main/triton/src/fds_triton/runtime.py)
+- Add `fastdialoguesidon_setup.sh` to provision the environment. Resolve the
+  model bundle in-process through the Hugging Face Hub cache or a local
+  directory supplied with `--model_path`.
 - In a fresh Triton environment, run the common smoke test with `--seed=42`.
   Inspect both cosine scores and confirm that the selected source track is
   stored on the left. Check that an input just over 120 seconds is rejected
@@ -140,10 +147,10 @@ as it lands.
 **Implementation notes**
 
 - The runner uses the upstream FP16 Triton settings with 10-second CUDA graph
-  buckets and batch size one. It defaults to `--bundle weights` and `--seed 42`.
-  Each pair resets the RNG, and its output hash covers the seed, imported
-  upstream checkout and sources, bundle file digests, backend versions, and
-  matching settings. The editable upstream install supplies Git provenance.
+  buckets and batch size one. It defaults to `--seed 42` and resets the RNG
+  for each pair. The hash covers the seed, installed `fds-triton` version,
+  Hub snapshot revision or local bundle file digests, backend versions, and
+  matching settings. The setup script installs a tested upstream checkout.
   [Runner](../../scripts/baselines/fastdialoguesidon.py)
 - The matcher runs the pinned multilingual WeSpeaker ONNX model on CPU. It
   averages multichannel enrollment to mono and embeds the enrollment and
@@ -151,62 +158,62 @@ as it lands.
   channels and keeps ties in native order. Unusable enrollment, two silent
   output channels, and embedding errors fail the pair. The enrollment matching
   log records `cosine_scores.left` and `cosine_scores.right` in original channel
-  order, `selected_original_channel`, and `swapped`. The runner stages each
-  pair's output and publishes the log last. A failure before publication
-  leaves any previous complete pair available for reuse.
+  order, `selected_original_channel`, and `swapped`. Librosa loads float32
+  audio for matching and retains float64 samples for PCM32 and double WAVs
+  that may be swapped. The runner writes the interleaved PCM16 WAV directly,
+  invalidates any old log before replacing the WAV, and writes the new log
+  after matching succeeds. If writing or matching fails, it removes the
+  incomplete output WAV.
   [Matcher](../../scripts/baselines/enrollment_matching.py)
 
 **Setup and invocation**
 
-Use a dedicated Python 3.12 environment and CUDA builds of PyTorch and
-TorchAudio. TorchAudio 2.11 uses TorchCodec and FFmpeg shared libraries to
-read audio outside the upstream 16-bit PCM WAV fast path. Run these commands
-from the RTSS root and set `FDS_CHECKOUT` to a new clone location outside the
-input tree. [Upstream Triton setup](https://github.com/higurashi-ai/FastDialogueSidon/tree/da37ddda3485a3c0704dc9333f891aca1ef0ba52/triton#usage)
+Run the setup script from the RTSS root. It defaults to
+`output/baselines/fastdialoguesidon` and accepts an alternate install directory.
+It uses Python 3.12, CUDA 13.0 builds of PyTorch and TorchAudio, and installs
+TorchCodec and FFmpeg for inputs outside the upstream PCM16 fast path.
+[Setup script](../../scripts/baselines/fastdialoguesidon_setup.sh)
 
 ```bash
-FDS_CHECKOUT=/path/to/FastDialogueSidon
-git clone https://github.com/higurashi-ai/FastDialogueSidon.git "$FDS_CHECKOUT"
-git -C "$FDS_CHECKOUT" checkout da37ddda3485a3c0704dc9333f891aca1ef0ba52
-python -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.11.0 torchaudio==2.11.0
-python -m pip install -e "$FDS_CHECKOUT/triton" -e . 'onnxruntime>=1.20.1' torchcodec==0.11.0
-hf download higurashi-ai/FastDialogueSidon --revision daa52c2df05813cb7295cd77d85cd485b810fdc6 \
-    --local-dir "$FDS_CHECKOUT/weights"
-python -m pip check
+bash scripts/baselines/fastdialoguesidon_setup.sh
 ```
 
 The matcher uses the verified WeSpeaker cache shared with evaluation. It
 downloads the export on a cache miss. [WeSpeaker cache](../../README.md#model-cache-and-selection)
 
-Follow the common smoke test to copy the sample and select a GPU. Run the
-script from the RTSS root. `--bundle` defaults to `weights` in the working
-directory. `--input_filter` accepts one or more case-insensitive mixture path
-substrings. A run reuses a pair when its WAV and enrollment matching log
-both exist. Use `--overwrite` to regenerate them under the same hash.
+Follow the common smoke test to copy the sample and select a GPU. `--model_path`
+accepts a local bundle directory or a Hugging Face model ID and defaults to
+`higurashi-ai/FastDialogueSidon`. Hugging Face Hub downloads and caches the
+required files in-process. `--input_filter` accepts one or more case-insensitive
+mixture path substrings. A run reuses a pair when its WAV and enrollment
+matching log both exist. Use `--overwrite` to regenerate the pair.
 
 ```bash
-python scripts/baselines/fastdialoguesidon.py \
+conda run --no-capture-output --prefix output/baselines/fastdialoguesidon/env \
+    python scripts/baselines/fastdialoguesidon.py \
     --input_dir /path/to/temporary/inputs \
     --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
-    --bundle "$FDS_CHECKOUT/weights" --seed=42 --overwrite
+    --seed=42 --overwrite
 ```
 
 **Verification**
 
-- The fresh Python 3.12.13 environment used PyTorch and TorchAudio 2.11.0
-  with CUDA 13.0, Triton 3.6.0, Transformers 5.25.1, TorchCodec 0.11.0,
-  FFmpeg 6.1.1, and CPU ONNX Runtime 1.32.0 on an NVIDIA H200. `pip check`
-  passed. The smoke test reused the checksum-verified WeSpeaker model from
-  the local evaluation cache.
+- The setup script created a fresh Python 3.12 environment with PyTorch and
+  TorchAudio 2.11.0 for CUDA 13.0, Triton 3.6.0, Transformers 5.25.1,
+  TorchCodec 0.11.0, FFmpeg 7.1.1, and CPU ONNX Runtime 1.32.0. `pip check`
+  passed. TorchCodec loaded FFmpeg from that environment. The H200 smoke
+  test populated an empty Hugging Face cache with model revision
+  `daa52c2df05813cb7295cd77d85cd485b810fdc6` and reused the checksum-verified
+  WeSpeaker model from the local evaluation cache.
 - With seed 42, the copied CallFriend sample produced a 24 kHz stereo PCM16
-  WAV with 1,440,000 frames and provenance hash `e60a81d0`. Native left and
+  WAV with 1,440,000 frames and provenance hash `7738a3da`. Native left and
   right scored `0.4879793` and `0.1219771`, so native left stayed on the left.
-  Reversing the native channels triggered a swap and restored every sample.
-  Reuse worked with CUDA hidden. Overwrite regenerated byte-identical output
-  under the same hash. A mixture of 960,001 frames at 8 kHz failed before
-  model or waveform loading. Temporary CPU checks covered exact PCM32 swaps,
-  ties, silence, short enrollment, and embedding failure. Ruff lint and
-  format passed, and pytest reported 296 passed and 11 skipped.
+  Reuse worked with the Hub offline and CUDA hidden. Overwrite regenerated
+  byte-identical output under the same hash. The cached bundle also resolved
+  as a local model directory. A mixture of 960,001 frames at 8 kHz failed
+  before model or waveform loading. CPU checks verified exact PCM32 swaps,
+  ties, and silence. Ruff lint and format passed, and pytest reported 296
+  passed and 11 skipped.
 
 ### Stage 3 — Add DialogueSidon2
 

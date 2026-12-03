@@ -3,8 +3,6 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 
 def add_common_inference_args(parser: argparse.ArgumentParser) -> None:
@@ -21,17 +19,11 @@ def write_inference_args(input_dir: str | os.PathLike[str], inference_args: Mapp
     sorted_json = json.dumps(payload, sort_keys=True)
     hash_str = hashlib.md5(sorted_json.encode()).hexdigest()[:8]
 
-    json_file = Path(input_dir) / f"args_{hash_str}.json"
-    if not json_file.exists():
-        json_file.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=json_file.parent, prefix=f".{json_file.stem}.") as staging:
-            staged = Path(staging) / json_file.name
-            staged.write_text(json.dumps(payload, indent=4), encoding="utf-8")
-            # Publish the complete record once, keeping its inode stable for concurrent baseline runs.
-            try:
-                os.link(staged, json_file)
-            except FileExistsError:
-                pass
+    json_file = os.path.join(input_dir, f"args_{hash_str}.json")
+    if not os.path.exists(json_file):
+        os.makedirs(input_dir, exist_ok=True)
+        with open(json_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=4)
 
     return hash_str
 
