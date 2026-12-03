@@ -10,7 +10,7 @@ from realtime_speech_separation.eval_cli import get_inference_hash, get_input_fi
 
 @pytest.fixture
 def nested_audio(tmp_path: Path) -> Path:
-    """Create nested variants, misleading companions, and sidecars."""
+    """Create nested audio variants and non-audio files for discovery checks."""
     names = (
         "DatasetA/session/call_name.wav",
         "DatasetA/session/call_name_reference.wav",

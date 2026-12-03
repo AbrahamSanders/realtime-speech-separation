@@ -37,7 +37,7 @@ def get_reference_file(input_file: str) -> str:
 
 
 def get_separated_files(input_file: str) -> list[str]:
-    """Find adjacent audio outputs, ignoring sidecars, directories, and empty IDs."""
+    """Find adjacent audio outputs with a nonempty inference ID."""
     mixture = Path(input_file)
     prefix = f"{mixture.stem}_separated_"
     return sorted(

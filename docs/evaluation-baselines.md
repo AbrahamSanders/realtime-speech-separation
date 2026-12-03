@@ -6,16 +6,15 @@ This document specifies the baseline speech separation models to be used in comp
 
 ### Setup and Inference
 
-Each baseline model should be cloned from its official repository and set up according to its respective instructions in a fresh python environment.
-Only the core `realtime-speech-separation` package with no extras should be needed to run the baseline scripts in their environments (it provides 
-numpy and librosa used by shared utility functions). No unit tests of baseline system setup or inference are needed.
+Each baseline model should be cloned from its official repository and set up according to its respective instructions in a fresh Python environment.
+Install the core `realtime-speech-separation` package without extras. No unit tests of baseline system setup or inference are needed.
 
 A script to run inference using the baseline on the mixture + enrollment pairs under an input directory shall go into the `scripts/baselines` directory.
 
 For example, to run inference using the `FastDialogueSidon` baseline on the pairs under `output/eval/dataset_magicodec_131k_60s_dev_metadata`, we would run:
 
 ```bash
-python scripts/baselines/fastdialoguesidon.py
+python scripts/baselines/fastdialoguesidon.py \
     --input_dir=output/eval/dataset_magicodec_131k_60s_dev_metadata \
     --seed=42
 ```
@@ -56,7 +55,7 @@ To achieve this without a reference separation, we can embed the target speaker'
 and then compare it with the embeddings of the separated channels to determine which channel corresponds to the target speaker.
 The channel with the highest cosine similarity to the target speaker embedding would be assigned as the target speaker (left) channel.
 
-The cosine similarities should be recorded and output to a companion JSON file:
+Record the cosine similarities in a JSON enrollment matching log beside the separated WAV.
 
 ```text
 input_dir/
@@ -81,8 +80,7 @@ and [data_utils.py](../src/realtime_speech_separation/utils/data_utils.py).
 Allow the baseline pipelines to handle audio loading/saving, preprocessing, and model inference.
 
 For baselines that require post-hoc enrollment matching of arbitrarily-assigned channels, implement and share a single reusable function that takes the
-output audio path, reads it, flips the channels if necessary, and writes the corrected audio back to the same path along with its corresponding 
-enrollment matching JSON file.
+output audio path, reads it, flips the channels if necessary, and writes the corrected audio back to the same path along with its enrollment matching log.
 
 ### Verification
 

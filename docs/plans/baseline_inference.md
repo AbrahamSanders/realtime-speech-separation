@@ -1,6 +1,6 @@
 # Baseline inference implementation plan
 
-Stage 1 is implemented. Stages 2–6 are pending.
+Stages 1 and 2 are implemented. Stages 3–6 are pending.
 
 ## Objective and scope
 
@@ -13,10 +13,17 @@ the causal and non-causal checkpoints through one entry point.
 Discover mixture and enrollment audio recursively and write a separated WAV next
 to each pair. Write one `args_<hash>.json` per inference configuration at the
 input root. Duplex outputs place the enrollment-matched target on the left and
-write matching scores in a sidecar. WeSep produces a mono target. The existing
-`rtss.eval` CLI can then group and evaluate all five configurations alongside
-RTSS output. [Evaluation protocol](../evaluation-protocol.md) ·
+write the scores in an enrollment matching log. WeSep produces a mono target.
+The existing `rtss.eval` CLI can then group and evaluate all five configurations
+alongside RTSS output. [Evaluation protocol](../evaluation-protocol.md) ·
 [Evaluation CLI](../../src/realtime_speech_separation/eval_cli.py)
+
+## Documentation
+
+Keep the baseline specification focused on requirements. Record each stage's
+implementation decisions, dependencies, tested setup and invocation commands,
+and verification results in that stage's implementation notes.
+[Baseline specification](../evaluation-baselines.md)
 
 ## Changes from current inference
 
@@ -62,11 +69,11 @@ Keep RTSS extras and backend dependencies out of the base package.
   backend options, effective seed where used, and the enrollment-matching model
   and settings for duplex runs. Exclude `--input_dir`, `--input_filter`, and
   `--overwrite` from the hash so selections and retries share the same identity.
-- Save `<stem>_separated_<hash>.wav` beside the mixture. For duplex runs, also
-  save `<stem>_separated_<hash>_enroll_matching.json`. Interleave upstream mono
-  tracks with matching rates and frame counts when a stereo WAV is needed.
-  Keep the native sample rate and timing.
-- Skip pairs whose WAV and required matching JSON already exist. Use
+- Save `<stem>_separated_<hash>.wav` beside the mixture. For duplex runs, write
+  the enrollment matching log as `<stem>_separated_<hash>_enroll_matching.json`.
+  Interleave upstream mono tracks with matching rates and frame counts when a
+  stereo WAV is needed. Keep the native sample rate and timing.
+- Skip pairs whose WAV and required enrollment matching log already exist. Use
   `--overwrite` to regenerate them with the same inference hash.
 - Run each separator on the default visible CUDA device.
 
@@ -110,8 +117,9 @@ as it lands.
   complete separated channel. The evaluator's VAD and utterance selection are
   specific to scoring. [WeSpeaker adapter](../../src/realtime_speech_separation/evaluation/speaker.py)
 - Implement one path-based matcher that reads the two-channel WAV, computes
-  raw cosine scores in original left/right order, and writes the sidecar with
-  both scores, the selected original channel, and whether a swap occurred.
+  raw cosine scores in original left/right order, and writes both scores, the
+  selected original channel, and whether a swap occurred to the enrollment
+  matching log.
   Swap the samples in place on the WAV when the right channel wins,
   preserving its rate, frame count, and WAV subtype. Keep the original order
   on exact ties. Record `null` for a silent output channel and use the other
@@ -129,6 +137,77 @@ as it lands.
   stored on the left. Check that an input just over 120 seconds is rejected
   before the upstream loader runs.
 
+**Implementation notes**
+
+- The runner uses the upstream FP16 Triton settings with 10-second CUDA graph
+  buckets and batch size one. It defaults to `--bundle weights` and `--seed 42`.
+  Each pair resets the RNG, and its output hash covers the seed, imported
+  upstream checkout and sources, bundle file digests, backend versions, and
+  matching settings. The editable upstream install supplies Git provenance.
+  [Runner](../../scripts/baselines/fastdialoguesidon.py)
+- The matcher runs the pinned multilingual WeSpeaker ONNX model on CPU. It
+  averages multichannel enrollment to mono and embeds the enrollment and
+  each whole separated channel at 16 kHz. It records `null` for all-zero
+  channels and keeps ties in native order. Unusable enrollment, two silent
+  output channels, and embedding errors fail the pair. The enrollment matching
+  log records `cosine_scores.left` and `cosine_scores.right` in original channel
+  order, `selected_original_channel`, and `swapped`. The runner stages each
+  pair's output and publishes the log last. A failure before publication
+  leaves any previous complete pair available for reuse.
+  [Matcher](../../scripts/baselines/enrollment_matching.py)
+
+**Setup and invocation**
+
+Use a dedicated Python 3.12 environment and CUDA builds of PyTorch and
+TorchAudio. TorchAudio 2.11 uses TorchCodec and FFmpeg shared libraries to
+read audio outside the upstream 16-bit PCM WAV fast path. Run these commands
+from the RTSS root and set `FDS_CHECKOUT` to a new clone location outside the
+input tree. [Upstream Triton setup](https://github.com/higurashi-ai/FastDialogueSidon/tree/da37ddda3485a3c0704dc9333f891aca1ef0ba52/triton#usage)
+
+```bash
+FDS_CHECKOUT=/path/to/FastDialogueSidon
+git clone https://github.com/higurashi-ai/FastDialogueSidon.git "$FDS_CHECKOUT"
+git -C "$FDS_CHECKOUT" checkout da37ddda3485a3c0704dc9333f891aca1ef0ba52
+python -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.11.0 torchaudio==2.11.0
+python -m pip install -e "$FDS_CHECKOUT/triton" -e . 'onnxruntime>=1.20.1' torchcodec==0.11.0
+hf download higurashi-ai/FastDialogueSidon --revision daa52c2df05813cb7295cd77d85cd485b810fdc6 \
+    --local-dir "$FDS_CHECKOUT/weights"
+python -m pip check
+```
+
+The matcher uses the verified WeSpeaker cache shared with evaluation. It
+downloads the export on a cache miss. [WeSpeaker cache](../../README.md#model-cache-and-selection)
+
+Follow the common smoke test to copy the sample and select a GPU. Run the
+script from the RTSS root. `--bundle` defaults to `weights` in the working
+directory. `--input_filter` accepts one or more case-insensitive mixture path
+substrings. A run reuses a pair when its WAV and enrollment matching log
+both exist. Use `--overwrite` to regenerate them under the same hash.
+
+```bash
+python scripts/baselines/fastdialoguesidon.py \
+    --input_dir /path/to/temporary/inputs \
+    --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
+    --bundle "$FDS_CHECKOUT/weights" --seed=42 --overwrite
+```
+
+**Verification**
+
+- The fresh Python 3.12.13 environment used PyTorch and TorchAudio 2.11.0
+  with CUDA 13.0, Triton 3.6.0, Transformers 5.25.1, TorchCodec 0.11.0,
+  FFmpeg 6.1.1, and CPU ONNX Runtime 1.32.0 on an NVIDIA H200. `pip check`
+  passed. The smoke test reused the checksum-verified WeSpeaker model from
+  the local evaluation cache.
+- With seed 42, the copied CallFriend sample produced a 24 kHz stereo PCM16
+  WAV with 1,440,000 frames and provenance hash `e60a81d0`. Native left and
+  right scored `0.4879793` and `0.1219771`, so native left stayed on the left.
+  Reversing the native channels triggered a swap and restored every sample.
+  Reuse worked with CUDA hidden. Overwrite regenerated byte-identical output
+  under the same hash. A mixture of 960,001 frames at 8 kHz failed before
+  model or waveform loading. Temporary CPU checks covered exact PCM32 swaps,
+  ties, silence, short enrollment, and embedding failure. Ruff lint and
+  format passed, and pytest reported 296 passed and 11 skipped.
+
 ### Stage 3 — Add DialogueSidon2
 
 - Add `dialoguesidon2.py` around the official inference module and confirm
@@ -138,8 +217,8 @@ as it lands.
   tracks and apply the shared matcher.
   [DialogueSidon2 inference](https://github.com/sarulab-speech/Sidon/#inference-1)
 - In a fresh Sidon environment, run the common smoke test on the full
-  60-second mixture and verify a single aligned stereo WAV and matching
-  sidecar at the expected paths.
+  60-second mixture and verify the aligned stereo WAV and enrollment matching
+  log at the expected paths.
 
 ### Stage 4 — Add Kezek
 
@@ -153,7 +232,8 @@ as it lands.
   [Kezek pipeline](https://raw.githubusercontent.com/Manifestro/kezek/main/kezek/pipeline.py)
 - In a fresh Kezek environment, run the common smoke test on the full
   60-second mixture. Verify that the output includes all samples across
-  multiple windows and that the matching sidecar agrees with the channel order.
+  multiple windows and that the enrollment matching log agrees with the
+  channel order.
 
 ### Stage 5 — Add both WeSep Real-TSE checkpoints
 
@@ -182,14 +262,14 @@ as it lands.
 
 ### Stage 6 — Verify evaluator compatibility and document the workflow
 
-- Add a README link to baseline setup and usage. Document tested install and
-  invocation commands per environment, checkpoint selection, output naming,
-  and enrollment matching in the baseline documentation.
+- Add a README link to baseline setup and usage in this plan. Keep tested
+  install and invocation commands, checkpoint selection, output naming, and
+  enrollment matching details in the relevant stage notes.
 - Copy the example's reference and an existing RTSS separation into the
   temporary tree for integration. Run `rtss.eval --metrics core` with the same
   filter and verify that RTSS and the baseline configurations produce distinct
-  reports, with the duplex sidecars excluded from file discovery and mono
-  results marked target-only.
+  reports. Verify that file discovery skips enrollment matching logs and that
+  evaluation marks mono results as target-only.
 - Re-run one baseline with the same arguments to verify reuse, then with
   `--overwrite` to verify regeneration under the same hash. Confirm that a
   different selection only changes which inputs are processed.

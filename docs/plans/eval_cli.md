@@ -330,14 +330,14 @@ backend version resolution remains in owning stages.
   Alignment is a caller guarantee: do not shift, truncate, pad, normalize, or clip
   recordings. Inference has already removed its configured delay.
 - Remove enrollment loading. Match adjacent separated audio by mixture stem and
-  supported extension, ignore sidecars/directories, sort deterministically, and
+  supported extension, skip non-audio files and directories, sort deterministically, and
   retain the entire inference suffix. Preserve input filtering locally to eval;
   keep metric/VAD/speaker/ASR backend assets outside discovery paths.
 
 **Tests:** small temporary WAV triples covering mono/stereo estimates, one
 resampling case, absent enrollment, unreadable/missing audio, invalid waveforms,
 wrong channel counts, and mismatched lengths. Use one nested discovery fixture
-with sidecars, multiple inference suffixes, and filters.
+with non-audio files, multiple inference suffixes, and filters.
 
 **Implementation notes:**
 
@@ -365,7 +365,7 @@ with sidecars, multiple inference suffixes, and filters.
   case-insensitive full-path substring matching, OR semantics, and unstripped
   terms. Adjacent separation discovery requires a regular audio file with the exact mixture-stem prefix
   and a nonempty inference suffix; results are sorted. The whole suffix,
-  including underscores, is retained. Sidecars, directories, and nonadjacent
+  including underscores, is retained. Non-audio files, directories, and nonadjacent
   outputs are ignored. Shared discovery and inference utilities are unchanged.
 - Assumptions: use the existing supported extensions (`.wav`, `.flac`, `.mp3`,
   `.opus`), matching extensions without case sensitivity. Stem matching remains
@@ -385,7 +385,7 @@ with sidecars, multiple inference suffixes, and filters.
   missing/unreadable files on each side, empty/nonfinite waveforms, unsupported
   channel counts, silence, and unequal resampled lengths. One nested discovery
   fixture covers supported extensions, multiple full inference suffixes,
-  sidecars/directories, and filters. CLI tests use fake legacy scoring/reporting
+  non-audio files, directories, and filters. CLI tests use fake legacy scoring/reporting
   dependencies to verify target-only/stereo loading without enrollment and
   continuation after invalid audio. The isolated package-import test includes
   audio loading and discovery and checks that optional backends stay unloaded.
