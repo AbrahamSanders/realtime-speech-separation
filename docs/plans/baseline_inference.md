@@ -1,5 +1,7 @@
 # Baseline inference implementation plan
 
+Stage 1 is implemented. Stages 2–6 are pending.
+
 ## Objective and scope
 
 Add four entry points under `scripts/baselines/` for FastDialogueSidon,
@@ -31,9 +33,10 @@ RTSS output. [Evaluation protocol](../evaluation-protocol.md) ·
   [Hash helper](../../src/realtime_speech_separation/utils/cli_utils.py) ·
   [RTSS inference CLI](../../src/realtime_speech_separation/inference_cli.py)
 - Give all four scripts `--input_dir`, `--input_filter`, and `--overwrite`.
-  Keep discovery, run identity, and output handling in a small shared module
-  under `src/realtime_speech_separation/`. Leave model loading, preprocessing,
-  resampling, chunking, and native audio output to each upstream pipeline.
+  Each standalone script discovers its inputs using the baseline pairing utility,
+  records its inference settings, calls the upstream pipeline, and saves the
+  results. The upstream pipeline handles model loading, preprocessing,
+  resampling, and chunking.
 
 ## Libraries and resources
 
@@ -52,50 +55,51 @@ Keep RTSS extras and backend dependencies out of the base package.
 | `kezek.py` | `kezek-separate` with `manifestro/kezek-v1`. [CLI](https://github.com/Manifestro/kezek#use) | Stereo, 16 kHz |
 | `wesep_real_tse.py` | `evaluate.py` with `tfmap_context_100` or `tfmap_context_causal_100`. [Inference](https://github.com/REAL-TSE/wesep-real-tse#3-run-inference) | Mono, 16 kHz with the supplied inference settings |
 
-## Shared inference contract
+## Script conventions
 
 - Hash the resolved conditions that affect output, including baseline name,
   upstream implementation and model revision or digest, checkpoint or variant,
   backend options, effective seed where used, and the enrollment-matching model
   and settings for duplex runs. Exclude `--input_dir`, `--input_filter`, and
   `--overwrite` from the hash so selections and retries share the same identity.
-- Run upstream inference into a temporary location on the output filesystem.
-  Where upstream writes two mono files, check equal rates and frame counts
-  before interleaving them into a stereo WAV. Keep the native sample rate and
-  timing. Final names are `<stem>_separated_<hash>.wav` and, for duplex runs,
-  `<stem>_separated_<hash>_enroll_matching.json`.
-- After validating the staged WAV and sidecar, serialize publication for the
-  same output path. On duplex overwrite, withdraw the old WAV before replacing
-  the sidecar. Publish the new WAV last so an interrupted write can be retried.
-  By default, skip a completed WAV and, for duplex runs, require its matching
-  sidecar before skipping. Rerun incomplete pairs and use `--overwrite` to
-  recompute completed ones.
-- Report the input path and reason for invalid audio or inference failures, and
-  return a nonzero status when any selected pair fails. Keep successful outputs
-  available for retry. Use the default visible CUDA device for each separator
-  and report setup failures if CUDA is unavailable.
+- Save `<stem>_separated_<hash>.wav` beside the mixture. For duplex runs, also
+  save `<stem>_separated_<hash>_enroll_matching.json`. Interleave upstream mono
+  tracks with matching rates and frame counts when a stereo WAV is needed.
+  Keep the native sample rate and timing.
+- Skip pairs whose WAV and required matching JSON already exist. Use
+  `--overwrite` to regenerate them with the same inference hash.
+- Run each separator on the default visible CUDA device.
 
 ## Implementation stages
 
-Stage 1 establishes the shared runner. Stage 2 adds enrollment matching and the
-first duplex pipeline. Stages 3 and 4 reuse that path. Stage 5 depends on
-Stage 1 and its environment compatibility check can start there. Stage 6
-verifies the combined workflow. Record the actual setup, checks, and deviations
-in each stage as it lands.
+Stage 1 provides discovery and provenance utilities. Stage 2 adds the first
+standalone script and the enrollment matcher. Stages 3 and 4 reuse the matcher
+in their own scripts. Stage 5 adds both WeSep checkpoints. Stage 6 verifies
+evaluation of their outputs. Record the setup and smoke checks in each stage
+as it lands.
 
 ### Stage 1 — Add discovery and inference provenance
 
-- Add shared input, output, and reuse logic using the contract above. Keep
-  each script responsible for its upstream checkpoint arguments and inference
-  call. Keep upstream imports and model loading out of discovery and CLI help.
-- Keep the eight-character hash format and write the resolved hashed payload
-  into `args_<hash>.json` before publishing outputs. Preserve the RTSS
+- Add a utility under `scripts/baselines/` for recursive mixture and enrollment
+  pairing using `get_audio_files`. Return the paths for each script to process.
+- Extract the RTSS argument record writer so each script can give it its own
+  settings. Keep the eight-character hash format and preserve the RTSS
   `llm_model_path` entry through its existing helper.
-- In a temporary tree, inspect pair discovery and output paths with nested
-  mixtures, companion files, and an orphan mixture. Compare a known RTSS
-  argument payload and hash before and after the helper extraction. Confirm a
-  changed baseline or checkpoint changes the hash and selection flags leave
-  it stable.
+- Smoke-check discovery and the known RTSS hash in a temporary directory.
+
+**Implementation notes**
+
+- `get_mixture_enrollment_pairs` returns sorted paths. It uses the mixture's
+  exact extension for the neighboring enrollment. An orphan is reported and
+  skipped. [Baseline pairing utility](../../scripts/baselines/baseline_utils.py)
+- `write_inference_args` hashes the settings supplied by the caller and saves
+  `args_<hash>.json` at the input root. Each standalone script supplies its own
+  model settings and handles output paths and reuse.
+  [Provenance utility](../../src/realtime_speech_separation/utils/cli_utils.py)
+- A temporary-directory smoke check confirmed nested discovery, case-insensitive
+  filtering, and stable hashes for reordered settings. Changing the checkpoint
+  changed the baseline hash. The known RTSS payload kept hash `084ca796` and its
+  `llm_model_path` entry. Ruff and the existing pytest suite passed.
 
 ### Stage 2 — Add enrollment matching and FastDialogueSidon
 
@@ -108,7 +112,7 @@ in each stage as it lands.
 - Implement one path-based matcher that reads the two-channel WAV, computes
   raw cosine scores in original left/right order, and writes the sidecar with
   both scores, the selected original channel, and whether a swap occurred.
-  Swap the samples in place on the staged WAV when the right channel wins,
+  Swap the samples in place on the WAV when the right channel wins,
   preserving its rate, frame count, and WAV subtype. Keep the original order
   on exact ties. Record `null` for a silent output channel and use the other
   channel if it has a valid score. Fail the pair for unusable enrollment, no
@@ -167,9 +171,8 @@ in each stage as it lands.
 - Add `wesep_real_tse.py` with an explicit checkpoint choice for
   `tfmap_context_100` and `tfmap_context_causal_100`. Invoke upstream
   `evaluate.py` with `--device cuda`, the mixture and enrollment paths, and
-  the staged output path. Validate that the mixture is at most 60 seconds.
-  Treat a missing output WAV as a failed pair even if upstream exits
-  successfully. Publish the native mono target directly.
+  the final output path. Validate that the mixture is at most 60 seconds.
+  Save the native mono target directly.
   [Upstream inference script](https://raw.githubusercontent.com/REAL-TSE/wesep-real-tse/main/evaluate.py)
 - Run the common smoke test for both checkpoints in the fresh WeSep environment.
   Confirm that a 60-second input works for each, that each writes a single
