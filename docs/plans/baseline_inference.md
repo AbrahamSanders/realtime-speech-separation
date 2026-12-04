@@ -1,6 +1,6 @@
 # Baseline inference implementation plan
 
-Stages 1–4 are implemented. Stages 5–6 are pending.
+Stages 1–5 are implemented. Stage 6 is pending.
 
 ## Objective and scope
 
@@ -64,7 +64,7 @@ Keep RTSS extras and backend dependencies out of the base package.
 | `fastdialoguesidon.py` | Triton runtime and the FastDialogueSidon weights bundle. [Quick start](https://github.com/higurashi-ai/FastDialogueSidon#quick-start) | Stereo, 24 kHz |
 | `dialoguesidon2.py` | `sidon.dialoguesidon2.infer` and the DialogueSidon2 release bundle. [Inference](https://github.com/sarulab-speech/Sidon/#inference-1) | Stereo, 24 kHz |
 | `kezek.py` | `Kezek.from_pretrained` with `manifestro/kezek-v1` and the CLI audio loader. [Upstream usage](https://github.com/Manifestro/kezek#use) | Stereo, 16 kHz |
-| `wesep_real_tse.py` | `evaluate.py` with `tfmap_context_100` or `tfmap_context_causal_100`. [Inference](https://github.com/REAL-TSE/wesep-real-tse#3-run-inference) | Mono, 16 kHz with the supplied inference settings |
+| `wesep_real_tse.py` | WeSep's extractor with `tfmap_context_100` or `tfmap_context_causal_100` and the settings from `evaluate.py`. [Inference](https://github.com/REAL-TSE/wesep-real-tse#3-run-inference) | Mono, 16 kHz with the supplied inference settings |
 
 ## Script conventions
 
@@ -392,16 +392,109 @@ conda run --no-capture-output --prefix output/baselines/kezek/env \
   [Upstream requirements](https://raw.githubusercontent.com/REAL-TSE/wesep-real-tse/main/requirements.txt) ·
   [RTSS package requirements](../../pyproject.toml)
 - Add `wesep_real_tse.py` with an explicit checkpoint choice for
-  `tfmap_context_100` and `tfmap_context_causal_100`. Invoke upstream
-  `evaluate.py` with `--device cuda`, the mixture and enrollment paths, and
-  the final output path. Validate that the mixture is at most 60 seconds.
-  Save the native mono target directly.
+  `tfmap_context_100` and `tfmap_context_causal_100`. Load the upstream
+  extractor on CUDA with the settings from `evaluate.py` and reuse the
+  model across mixture/enrollment pairs. Validate that each mixture is at most
+  60 seconds and save the native mono target directly.
   [Upstream inference script](https://raw.githubusercontent.com/REAL-TSE/wesep-real-tse/main/evaluate.py)
 - Run the common smoke test for both checkpoints in the fresh WeSep environment.
   Confirm that a 60-second input works for each, that each writes a single
   channel under a distinct hash, and that a longer input fails before
   inference. Confirm the output rate against the checkpoint and inference
   settings.
+
+**Implementation notes**
+
+- The runner requires `--checkpoint` for either the non-causal
+  `tfmap_context_100` or the causal `tfmap_context_causal_100`. It checks the
+  mixture's frame count against the 60-second limit at its original sample
+  rate. The first valid pair that needs inference loads the model on CUDA
+  through `wesep.load_model_local`. Each pair uses `extract_speech` with
+  the upstream waveform and output normalization and writes the mono target
+  at 16 kHz. An existing WAV is reused unless `--overwrite` is set.
+  [Runner](../../scripts/baselines/wesep_real_tse.py)
+- Upstream enrollment VAD uses Silero to detect speech in the enrollment,
+  concatenates the detected speech segments, and skips extraction if it
+  finds none. The flag applies only to enrollment. The baseline keeps
+  VAD disabled and uses the full enrollment.
+  [Upstream extractor](https://github.com/REAL-TSE/wesep-real-tse/blob/d9ed77d788e9bc8ca08d15854defe404e4593773/wesep/cli/extractor.py)
+- The inference hash includes the checkpoint name, SHA-256 digests of
+  `avg_model.pt` and `config.yaml`, installed WeSep and backend versions, and
+  the inference settings. The source revision is pinned in the setup script.
+  The runner applies `--seed` before every extraction, including the first,
+  because the enrollment filterbank uses random dither. The seed defaults
+  to 42 and accepts unsigned 32-bit integers, the range supported by NumPy
+  in WeSep's seed helper.
+  [Upstream inference source](https://github.com/REAL-TSE/wesep-real-tse/blob/d9ed77d788e9bc8ca08d15854defe404e4593773/evaluate.py)
+
+**Setup and invocation**
+
+Run the setup from the RTSS root. It defaults to
+`output/baselines/wesep_real_tse` and accepts an alternate install directory.
+It clones WeSep at `d9ed77d788e9bc8ca08d15854defe404e4593773` and installs
+WeSpeaker at `8f53b6485d9f88a207bd17e7f8dba899495ec794` as upstream specifies.
+The setup uses Python 3.12, CUDA 12.8 builds of PyTorch and TorchAudio, and the
+RTSS core package. The TorchAudio range keeps both its native file loader and
+the backend API used by S3PRL. The setup installs PyYAML and the packages
+WeSpeaker imports at startup, including ONNX Runtime, S3PRL, OpenAI Whisper
+and PEFT. The Whisper frontend imports `openai-whisper` under the name
+`whisper`. These checkpoint runs use their bundled speaker encoder. Installing
+the inference dependencies directly lets pip resolve NumPy, librosa, and tqdm
+against the RTSS minimums. WeSpeaker's dependency on `hdbscan` 0.8.37 required
+a C compiler for its Python 3.12 wheel build.
+[Setup script](../../scripts/baselines/wesep_real_tse_setup.sh)
+
+```bash
+bash scripts/baselines/wesep_real_tse_setup.sh
+```
+
+Download the official checkpoint archive and extract the two `tfmap_context_*`
+directories into `output/baselines/wesep_real_tse/pretrained/`. Each directory
+contains `avg_model.pt` and `config.yaml`. The default model location is the
+`pretrained` directory beside the upstream clone. Use `--upstream_dir` for a
+clone at a custom location and `--pretrained_dir` if the checkpoints are
+stored elsewhere. The runner imports WeSep from the clone, which contains
+model modules omitted by the upstream wheel.
+[Official checkpoint download](https://github.com/REAL-TSE/wesep-real-tse#2-download-pretrained-model)
+
+After copying the sample into a temporary input tree and selecting a GPU as
+described in the common smoke test, run both variants separately.
+
+```bash
+for checkpoint in tfmap_context_100 tfmap_context_causal_100; do
+    conda run --no-capture-output --prefix output/baselines/wesep_real_tse/env \
+        python scripts/baselines/wesep_real_tse.py \
+        --input_dir /path/to/temporary/inputs \
+        --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
+        --checkpoint "$checkpoint" --seed 42 --overwrite
+done
+```
+
+**Verification**
+
+- The Python 3.12.16 environment passed `pip check` and the upstream
+  `evaluate.py --help` check. It resolved WeSep and WeSpeaker to package
+  version `0.0.0`, PyTorch and TorchAudio to `2.8.0+cu128`, NumPy to
+  `1.26.4`, librosa to `0.11.0`, and tqdm to `4.70.1`. WeSpeaker's
+  additional imports used ONNX Runtime `1.32.0`, S3PRL `0.4.18`, OpenAI
+  Whisper `20250625`, and PEFT `0.22.0`.
+- On an H200, both checkpoints processed the full 60-second CallFriend sample
+  and wrote mono PCM16 WAVs with 960,000 frames at 16 kHz. Both checkpoint
+  configs and the explicit 16 kHz extractor setting agreed with the WAV headers.
+  The non-causal hash was `6cdd2c50` and the causal hash was `ec2c9b5e`.
+  Each root args record recomputed to its output hash and matched the
+  checkpoint file digests. The direct runner loaded each checkpoint once
+  for two copies of the sample. All four WAVs were byte-identical to their
+  corresponding single-pair upstream CLI outputs.
+- Omitting `--seed` reused the existing seed-42 output. Running the non-causal
+  checkpoint with seed `4294967295` wrote two byte-identical copies under a
+  distinct hash. The CLI rejected values outside the supported seed range.
+- Both variants rejected a mixture of 480,001 frames at 8 kHz before
+  loading a model. Case-insensitive filtering reused both WAVs with
+  CUDA hidden. A second clean setup at a custom install path reused the
+  non-causal WAV using `--upstream_dir` and `--pretrained_dir`. An empty
+  selection succeeded before checking the upstream path. Ruff lint and
+  format passed, and pytest reported 296 passed and 11 skipped.
 
 ### Stage 6 — Verify evaluator compatibility and document the workflow
 

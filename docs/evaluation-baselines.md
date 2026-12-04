@@ -159,7 +159,7 @@ used by the [SLT 2026 Real-TSE Challenge](https://arxiv.org/pdf/2607.15198).
 
 The baseline models are causal and non-causal BSRNN models that accept a target speaker enrollment and output a single target speaker channel.
 
-Use the provided [inference script](https://github.com/REAL-TSE/wesep-real-tse#3-run-inference) with the `tfmap_context_100` (non-causal) and `tfmap_context_causal_100` (causal) checkpoints.
+Use the extractor and settings from the [upstream inference script](https://github.com/REAL-TSE/wesep-real-tse#3-run-inference) with the `tfmap_context_100` (non-causal) and `tfmap_context_causal_100` (causal) checkpoints.
 
 The maximum input length is not clearly documented, and the implementation code does not appear to use any chunking or overlap strategy for longer inputs. 
 The [Challenge Evaluation Dataset](https://huggingface.co/datasets/REAL-TSE/REAL-T) reports mean mixture lengths of around 18 seconds. It is likely
