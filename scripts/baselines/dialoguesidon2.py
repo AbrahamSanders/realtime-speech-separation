@@ -16,6 +16,7 @@ from realtime_speech_separation.evaluation.reporting import content_digest
 from realtime_speech_separation.utils.cli_utils import write_inference_args
 
 if TYPE_CHECKING:
+    import torch
     from sidon.model.dialoguesidon2.lightning_module import DialogueSidon2
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,33 @@ def _resolve_model(model_path: str) -> tuple[Path, dict[str, object]]:
         raise RuntimeError(f"Cannot download model {model_path}: {exc}") from exc
     bundle = Path(snapshot)
     return bundle, {"repo_id": model_path, "revision": bundle.name}
+
+
+def _run_settings(
+    matcher: EnrollmentMatcher, model_provenance: dict[str, object], device: torch.device
+) -> dict[str, object]:
+    """Record the installed Sidon runtime, inference settings, and matcher settings."""
+    import torch
+    from sidon.dialoguesidon2 import infer
+
+    return {
+        "baseline": "DialogueSidon2",
+        "checkpoint": "DialogueSidon2",
+        "upstream_version": version("sidon"),
+        "model": model_provenance,
+        "backend": "pytorch",
+        "backend_versions": {
+            **{name: version(name) for name in ("torch", "torchaudio", "transformers", "descript-audio-codec")},
+            "cuda": torch.version.cuda,
+            "cudnn": torch.backends.cudnn.version(),
+        },
+        "device": str(device),
+        "window_seconds": WINDOW_SECONDS,
+        "overlap_seconds": OVERLAP_SECONDS,
+        "sample_rate": infer.SAMPLE_RATE,
+        "wav_subtype": WAV_SUBTYPE,
+        "enrollment_matching": matcher.settings,
+    }
 
 
 def _run_pair(model: DialogueSidon2, matcher: EnrollmentMatcher, mixture: Path, enrollment: Path, output: Path) -> None:
@@ -89,29 +117,11 @@ def main(argv: list[str] | None = None) -> int:
     # Establish the run identity before checking for completed outputs.
     try:
         import torch
-        from sidon.dialoguesidon2 import infer
 
         bundle, model_provenance = _resolve_model(args.model_path)
         matcher = EnrollmentMatcher()
         device = torch.device("cuda:0")
-        settings = {
-            "baseline": "DialogueSidon2",
-            "checkpoint": "DialogueSidon2",
-            "upstream_version": version("sidon"),
-            "model": model_provenance,
-            "backend": "pytorch",
-            "backend_versions": {
-                **{name: version(name) for name in ("torch", "torchaudio", "transformers", "descript-audio-codec")},
-                "cuda": torch.version.cuda,
-                "cudnn": torch.backends.cudnn.version(),
-            },
-            "device": str(device),
-            "window_seconds": WINDOW_SECONDS,
-            "overlap_seconds": OVERLAP_SECONDS,
-            "sample_rate": infer.SAMPLE_RATE,
-            "wav_subtype": WAV_SUBTYPE,
-            "enrollment_matching": matcher.settings,
-        }
+        settings = _run_settings(matcher, model_provenance, device)
         inference_hash = write_inference_args(args.input_dir, settings)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         logger.error("Cannot prepare DialogueSidon2 inference: %s", exc)

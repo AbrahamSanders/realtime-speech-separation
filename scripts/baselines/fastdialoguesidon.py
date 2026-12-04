@@ -52,6 +52,36 @@ def _resolve_model(model_path: str) -> tuple[Path, dict[str, object]]:
     return bundle, {"repo_id": model_path, "revision": bundle.name}
 
 
+def _run_settings(matcher: EnrollmentMatcher, model_provenance: dict[str, object], seed: int) -> dict[str, object]:
+    """Record the installed Triton runtime, inference settings, and matcher settings."""
+    import torch
+
+    try:
+        torchcodec_version = version("torchcodec")
+    except PackageNotFoundError:
+        torchcodec_version = None
+    return {
+        "baseline": "FastDialogueSidon",
+        "checkpoint": "FastDialogueSidon",
+        "upstream_version": version("fds-triton"),
+        "model": model_provenance,
+        "backend": "triton",
+        "backend_versions": {
+            **{name: version(name) for name in ("torch", "triton", "torchaudio", "transformers", "safetensors")},
+            "cuda": torch.version.cuda,
+            "torchcodec": torchcodec_version,
+        },
+        "device": "cuda",
+        "dtype": "fp16",
+        "use_graph": True,
+        "bucket_seconds": BUCKET_SECONDS,
+        "max_batch": 1,
+        "gelu_tanh": True,
+        "seed": seed,
+        "enrollment_matching": matcher.settings,
+    }
+
+
 def _validate_mixture(mixture: str) -> None:
     """Reject empty or overlength audio using its original frame count and rate."""
     info = sf.info(mixture)
@@ -132,31 +162,8 @@ def main(argv: list[str] | None = None) -> int:
         from fds_triton import runtime
 
         bundle, model_provenance = _resolve_model(args.model_path)
-        try:
-            torchcodec_version = version("torchcodec")
-        except PackageNotFoundError:
-            torchcodec_version = None
-        settings = {
-            "baseline": "FastDialogueSidon",
-            "checkpoint": "FastDialogueSidon",
-            "upstream_version": version("fds-triton"),
-            "model": model_provenance,
-            "backend": "triton",
-            "backend_versions": {
-                **{name: version(name) for name in ("torch", "triton", "torchaudio", "transformers", "safetensors")},
-                "cuda": torch.version.cuda,
-                "torchcodec": torchcodec_version,
-            },
-            "device": "cuda",
-            "dtype": "fp16",
-            "use_graph": True,
-            "bucket_seconds": BUCKET_SECONDS,
-            "max_batch": 1,
-            "gelu_tanh": True,
-            "seed": args.seed,
-        }
         matcher = EnrollmentMatcher()
-        settings["enrollment_matching"] = matcher.settings
+        settings = _run_settings(matcher, model_provenance, args.seed)
         inference_hash = write_inference_args(args.input_dir, settings)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         logger.error("Cannot prepare FastDialogueSidon inference: %s", exc)
