@@ -69,10 +69,12 @@ Keep RTSS extras and backend dependencies out of the base package.
 ## Script conventions
 
 - Hash the resolved conditions that affect output, including baseline name,
-  upstream implementation and model revision or digest, checkpoint or variant,
-  backend options, effective seed where used, and the enrollment-matching model
-  and settings for duplex runs. Exclude `--input_dir`, `--input_filter`, and
-  `--overwrite` from the hash so selections and retries share the same identity.
+  installed upstream package version where available, model revision or digest,
+  checkpoint or variant, backend options, effective seed where used, and the
+  enrollment-matching model and settings for duplex runs. Record the tested
+  source commit in the setup script and stage notes. Exclude `--input_dir`,
+  `--input_filter`, and `--overwrite` from the hash so selections and retries
+  share the same identity.
 - Save `<stem>_separated_<hash>.wav` beside the mixture. For duplex runs, write
   the enrollment matching log as `<stem>_separated_<hash>_enroll_matching.json`.
   Interleave upstream mono tracks with matching rates and frame counts when a
@@ -150,7 +152,9 @@ as it lands.
   buckets and batch size one. It defaults to `--seed 42` and resets the RNG
   for each pair. The hash covers the seed, installed `fds-triton` version,
   Hub snapshot revision or local bundle file digests, backend versions, and
-  matching settings. The setup script installs a tested upstream checkout.
+  matching settings. The setup script uses pip to clone and install the `triton`
+  subdirectory at the tested commit `da37ddda3485a3c0704dc9333f891aca1ef0ba52`.
+  Pip uses a temporary checkout for this installation.
   [Runner](../../scripts/baselines/fastdialoguesidon.py)
 - The matcher runs the pinned multilingual WeSpeaker ONNX model on CPU. It
   averages multichannel enrollment to mono and embeds the enrollment and
@@ -205,6 +209,9 @@ conda run --no-capture-output --prefix output/baselines/fastdialoguesidon/env \
   test populated an empty Hugging Face cache with model revision
   `daa52c2df05813cb7295cd77d85cd485b810fdc6` and reused the checksum-verified
   WeSpeaker model from the local evaluation cache.
+- A fresh run of the pip Git installer passed `pip check` and imported
+  `fds-triton` 0.1.0 from the environment at the pinned commit. Pip cleaned up
+  its source checkout after installation.
 - With seed 42, the copied CallFriend sample produced a 24 kHz stereo PCM16
   WAV with 1,440,000 frames and provenance hash `7738a3da`. Native left and
   right scored `0.4879793` and `0.1219771`, so native left stayed on the left.
@@ -238,9 +245,9 @@ conda run --no-capture-output --prefix output/baselines/fastdialoguesidon/env \
 - The runner interleaves the two native float32 tracks in a 24 kHz float WAV
   to preserve their samples for enrollment matching and evaluation. It writes
   the shared matcher log beside the WAV and reuses pairs with both files
-  present. The inference hash includes the Sidon package version and Git
-  commit, the Hub snapshot revision or local release file digests, backend
-  settings, and enrollment matching settings. [Runner](../../scripts/baselines/dialoguesidon2.py) ·
+  present. The inference hash includes the installed Sidon package version,
+  the Hub snapshot revision or local release file digests, backend settings,
+  and enrollment matching settings. [Runner](../../scripts/baselines/dialoguesidon2.py) ·
   [Enrollment matcher](../../scripts/baselines/enrollment_matching.py)
 
 **Setup and invocation**
@@ -249,6 +256,7 @@ Run the setup script from the RTSS root. It defaults to
 `output/baselines/dialoguesidon2` and accepts an alternate install directory.
 It uses Python 3.12, PyTorch and TorchAudio 2.8 with CUDA 12.8, and FFmpeg for
 audio decoding. Sidon's relative-key attention uses the Transformers 4 API.
+Pip installs Sidon from a temporary checkout of the commit pinned in the script.
 [Setup script](../../scripts/baselines/dialoguesidon2_setup.sh)
 
 ```bash
@@ -279,9 +287,10 @@ conda run --no-capture-output --prefix output/baselines/dialoguesidon2/env \
   revision `aeb57646f869d7a10337e9790c8819834bf8bd8a`. Local release resolution
   recorded SHA-256 digests for the config and weights.
 - The copied 60-second CallFriend mixture ran on an H200. It produced
-  `29_separated_57b7d8a6.wav` with two channels and exactly 1,440,000 frames
-  at 24 kHz. The root record recomputed to hash `57b7d8a6`. The matching log
-  showed native left at `0.2123726` and native right at `0.5035160`, with a swap.
+  `29_separated_b35203e1.wav` with two channels and exactly 1,440,000 frames
+  at 24 kHz. The root record used `upstream_version` `0.1.0` and recomputed to
+  hash `b35203e1`. The matching log showed native left at `0.2123726` and native
+  right at `0.5035160`, with a swap.
   A separate upstream run confirmed native windows starting at 0, 25, and
   30 seconds and verified both saved channels sample for sample in swapped order.
   A case-insensitive selection reused both files with the Hub offline and
