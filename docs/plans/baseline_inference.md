@@ -1,6 +1,6 @@
 # Baseline inference implementation plan
 
-Stages 1 and 2 are implemented. Stages 3–6 are pending.
+Stages 1–3 are implemented. Stages 4–6 are pending.
 
 ## Objective and scope
 
@@ -226,6 +226,67 @@ conda run --no-capture-output --prefix output/baselines/fastdialoguesidon/env \
 - In a fresh Sidon environment, run the common smoke test on the full
   60-second mixture and verify the aligned stereo WAV and enrollment matching
   log at the expected paths.
+
+**Implementation notes**
+
+- The runner loads the official release once on the first visible GPU
+  (`cuda:0`) and passes each full recording to `sidon.dialoguesidon2.infer.separate`.
+  Sidon handles audio preparation, 30-second windows, nominal 5-second overlaps,
+  channel alignment, and crossfades. It anchors the last window to the end of
+  the recording, which can increase the last overlap. The model predicts both
+  tracks in a deterministic forward pass. [Sidon inference source](https://github.com/sarulab-speech/Sidon/blob/b0c5d0ceed571aff3df1583172ab4d357fe9b6de/src/sidon/dialoguesidon2/infer.py)
+- The runner interleaves the two native float32 tracks in a 24 kHz float WAV
+  to preserve their samples for enrollment matching and evaluation. It writes
+  the shared matcher log beside the WAV and reuses pairs with both files
+  present. The inference hash includes the Sidon package version and Git
+  commit, the Hub snapshot revision or local release file digests, backend
+  settings, and enrollment matching settings. [Runner](../../scripts/baselines/dialoguesidon2.py) ·
+  [Enrollment matcher](../../scripts/baselines/enrollment_matching.py)
+
+**Setup and invocation**
+
+Run the setup script from the RTSS root. It defaults to
+`output/baselines/dialoguesidon2` and accepts an alternate install directory.
+It uses Python 3.12, PyTorch and TorchAudio 2.8 with CUDA 12.8, and FFmpeg for
+audio decoding. Sidon's relative-key attention uses the Transformers 4 API.
+[Setup script](../../scripts/baselines/dialoguesidon2_setup.sh)
+
+```bash
+bash scripts/baselines/dialoguesidon2_setup.sh
+```
+
+Follow the common smoke test to copy the input pair and select a GPU.
+`--model_path` defaults to `sarulab-speech/DialogueSidon2` and accepts a
+Hugging Face Hub model ID or a local release directory containing
+`config.json` and `model.safetensors`. Hub releases and the shared WeSpeaker
+model are cached on first use. [DialogueSidon2 release](https://huggingface.co/sarulab-speech/DialogueSidon2) ·
+[WeSpeaker cache](../../README.md#model-cache-and-selection)
+
+```bash
+conda run --no-capture-output --prefix output/baselines/dialoguesidon2/env \
+    python scripts/baselines/dialoguesidon2.py \
+    --input_dir /path/to/temporary/inputs \
+    --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
+    --overwrite
+```
+
+**Verification**
+
+- The fresh environment passed `pip check` with Sidon 0.1.0 at
+  `b0c5d0ceed571aff3df1583172ab4d357fe9b6de`, Python 3.12.16, PyTorch and
+  TorchAudio 2.8.0+cu128, Transformers 4.57.6, TorchCodec 0.7.0, FFmpeg
+  7.1.1, and CPU ONNX Runtime 1.26.0. The official release resolved to Hub
+  revision `aeb57646f869d7a10337e9790c8819834bf8bd8a`. Local release resolution
+  recorded SHA-256 digests for the config and weights.
+- The copied 60-second CallFriend mixture ran on an H200. It produced
+  `29_separated_57b7d8a6.wav` with two channels and exactly 1,440,000 frames
+  at 24 kHz. The root record recomputed to hash `57b7d8a6`. The matching log
+  showed native left at `0.2123726` and native right at `0.5035160`, with a swap.
+  A separate upstream run confirmed native windows starting at 0, 25, and
+  30 seconds and verified both saved channels sample for sample in swapped order.
+  A case-insensitive selection reused both files with the Hub offline and
+  CUDA hidden. An empty selection exited successfully before model loading.
+- Ruff lint and format checks passed. Pytest reported 296 passed and 11 skipped.
 
 ### Stage 4 — Add Kezek
 
