@@ -1,6 +1,6 @@
 # Baseline inference implementation plan
 
-Stages 1–3 are implemented. Stages 4–6 are pending.
+Stages 1–4 are implemented. Stages 5–6 are pending.
 
 ## Objective and scope
 
@@ -63,7 +63,7 @@ Keep RTSS extras and backend dependencies out of the base package.
 | --- | --- | --- |
 | `fastdialoguesidon.py` | Triton runtime and the FastDialogueSidon weights bundle. [Quick start](https://github.com/higurashi-ai/FastDialogueSidon#quick-start) | Stereo, 24 kHz |
 | `dialoguesidon2.py` | `sidon.dialoguesidon2.infer` and the DialogueSidon2 release bundle. [Inference](https://github.com/sarulab-speech/Sidon/#inference-1) | Stereo, 24 kHz |
-| `kezek.py` | `kezek-separate` with `manifestro/kezek-v1`. [CLI](https://github.com/Manifestro/kezek#use) | Stereo, 16 kHz |
+| `kezek.py` | `Kezek.from_pretrained` with `manifestro/kezek-v1` and the CLI audio loader. [Upstream usage](https://github.com/Manifestro/kezek#use) | Stereo, 16 kHz |
 | `wesep_real_tse.py` | `evaluate.py` with `tfmap_context_100` or `tfmap_context_causal_100`. [Inference](https://github.com/REAL-TSE/wesep-real-tse#3-run-inference) | Mono, 16 kHz with the supplied inference settings |
 
 ## Script conventions
@@ -299,18 +299,84 @@ conda run --no-capture-output --prefix output/baselines/dialoguesidon2/env \
 
 ### Stage 4 — Add Kezek
 
-- Add `kezek.py` around the upstream `kezek-separate` CLI. Explicitly select
-  CUDA. Pass the whole mixture to retain native resampling, normalization,
-  and the separator's 8-second windows with 2-second overlap. Combine the
-  native A/B tracks and apply the shared matcher. Let the upstream pipeline
-  handle the input length and keep its diagnostic JSON in the temporary
-  workspace.
+- Add `kezek.py` around the upstream Kezek model on CUDA. Load the model
+  once and reuse it for every mixture that needs inference. Use the CLI's
+  audio loader and normalization and pass the whole waveform to the model
+  so it handles the input length and its 8-second windows with 2-second
+  overlap. Combine the native A/B tracks and apply the shared matcher.
   [Kezek CLI](https://raw.githubusercontent.com/Manifestro/kezek/main/kezek/cli.py) ·
   [Kezek pipeline](https://raw.githubusercontent.com/Manifestro/kezek/main/kezek/pipeline.py)
 - In a fresh Kezek environment, run the common smoke test on the full
   60-second mixture. Verify that the output includes all samples across
   multiple windows and that the enrollment matching log agrees with the
   channel order.
+
+**Implementation notes**
+
+- The runner loads Kezek on the first visible CUDA device when a pair first
+  needs inference. It uses `kezek.cli.read16k` to downmix and resample, then
+  applies and reverses the CLI's peak normalization around the model call.
+  Kezek handles windowing and crossfades. The runner logs the upstream speech
+  and overlap durations, writes the two tracks directly as one stereo PCM16
+  WAV, and applies the shared matcher. Pair failures are reported individually.
+  [Runner](../../scripts/baselines/kezek.py) · [Enrollment matcher](../../scripts/baselines/enrollment_matching.py)
+- The runner uses the official `manifestro/kezek-v1` checkpoint and the
+  upstream inference defaults, including the internal spectral initializer
+  seed of zero. The runner passes the resolved Hub revision to
+  `Kezek.from_pretrained` so the loaded weights match the recorded revision.
+  The inference hash records the installed Kezek version, model snapshot
+  revision, backend and inference settings, and enrollment matching settings.
+  [Kezek weights](https://huggingface.co/manifestro/kezek-v1) · [Kezek source](https://github.com/Manifestro/kezek/tree/e6af6cf4b3b8c97517e22f988df9d3965755186d)
+
+**Setup and invocation**
+
+Run the setup script from the RTSS root. It defaults to
+`output/baselines/kezek` and accepts an alternate install directory. It uses
+Python 3.12 and CUDA 12.8 builds of PyTorch and TorchAudio. Pip installs
+Kezek from a temporary checkout of `e6af6cf4b3b8c97517e22f988df9d3965755186d`.
+[Setup script](../../scripts/baselines/kezek_setup.sh)
+
+```bash
+bash scripts/baselines/kezek_setup.sh
+```
+
+Follow the common smoke test to copy the input pair and select a CUDA GPU
+with bfloat16 support. The first run caches the Kezek checkpoint and the
+shared WeSpeaker model. A run reuses a pair when its WAV and enrollment
+matching log both exist. Use `--overwrite` to regenerate the pair.
+[WeSpeaker cache](../../README.md#model-cache-and-selection)
+
+```bash
+conda run --no-capture-output --prefix output/baselines/kezek/env \
+    python scripts/baselines/kezek.py \
+    --input_dir /path/to/temporary/inputs \
+    --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
+    --overwrite
+```
+
+**Verification**
+
+- A fresh installation passed `pip check` with Python 3.12.16, Kezek 1.0.1,
+  PyTorch and TorchAudio 2.11.0+cu128, Hugging Face Hub 2.5.0, and CPU ONNX
+  Runtime 1.32.0. The first run populated an empty Hub cache with model
+  revision `04bfc5738c53505bb155debefaac08695c6f0bce` and used the existing
+  verified WeSpeaker cache.
+- On an H200, the copied 60-second CallFriend mixture produced
+  `29_separated_898afcf9.wav` with two PCM16 channels and 960,000 frames per
+  channel at 16 kHz. Both channels matched a separate upstream CLI run sample
+  for sample. The enrollment log recorded original A at `0.4903993` and B
+  at `0.7580320`, so B was saved on the left. The root args record recomputed
+  to the same hash, and the input tree contained only the final output and
+  matching log alongside the original pair and args record.
+- A case-insensitive selection reused the outputs with the Hub offline and
+  CUDA hidden. An offline overwrite regenerated the same hash and a
+  byte-identical WAV. An empty selection succeeded in the development
+  environment without loading Kezek. Ruff lint and format checks passed,
+  and pytest reported 296 passed and 11 skipped.
+- The direct-call runner loaded the model once for two copies of the
+  60-second sample in separate subdirectories. Both WAVs and matching logs
+  were byte-identical to the CLI-based runner's output under hash
+  `898afcf9`. Both pairs were reused with the Hub offline and CUDA hidden.
 
 ### Stage 5 — Add both WeSep Real-TSE checkpoints
 
