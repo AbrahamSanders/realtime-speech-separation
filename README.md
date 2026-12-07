@@ -142,6 +142,8 @@ rtss.separate \
     --seed=42
 ```
 
+For comparative inference against baseline separators, see the [baseline setup and usage guide](scripts/baselines/README.md).
+
 ### Evaluation CLI
 
 Put the mixture, reference, and each separation together in `--input_dir` or

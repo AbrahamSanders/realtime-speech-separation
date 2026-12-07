@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import logging
-import sys
+import os
+import shutil
+import tempfile
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zipfile import BadZipFile, ZipFile
 
 import soundfile as sf
 from baseline_utils import get_mixture_enrollment_pairs
@@ -19,12 +22,71 @@ if TYPE_CHECKING:
     from wesep.cli.extractor import Extractor
 
 logger = logging.getLogger(__name__)
-DEFAULT_UPSTREAM_DIR = Path(__file__).resolve().parents[2] / "output/baselines/wesep_real_tse/upstream"
 CHECKPOINTS = ("tfmap_context_100", "tfmap_context_causal_100")
 CHECKPOINT_FILES = ("avg_model.pt", "config.yaml")
+CHECKPOINT_ARCHIVE_ID = "1M4UqK2A2EeHmQ0pCevYqBgaYn3RvklgC"
+CHECKPOINT_ARCHIVE_SHA256 = "0a7e44050b1235db209181d7cda29ac93487fbb981ec768d3062b3243c49ce98"
 DEVICE = "cuda"
 SAMPLE_RATE = 16_000
 MAX_MIXTURE_SECONDS = 60
+
+
+def _resolve_model(model_path: str) -> Path:
+    """Resolve a local model directory or cache an official Real-TSE checkpoint."""
+    local_path = Path(model_path).expanduser()
+    if local_path.is_dir():
+        return local_path
+    if model_path not in CHECKPOINTS:
+        choices = ", ".join(CHECKPOINTS)
+        raise ValueError(f"Expected a Real-TSE checkpoint name ({choices}) or a local directory: {model_path}")
+
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    pretrained_dir = cache_root / "rtss" / "baselines" / "wesep_real_tse"
+    checkpoint = pretrained_dir / model_path
+    if all((checkpoint / filename).is_file() for filename in CHECKPOINT_FILES):
+        return checkpoint
+
+    # Google Drive serves both variants in one archive behind a confirmation page.
+    from gdown import download
+    from gdown.exceptions import DownloadError
+
+    pretrained_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=pretrained_dir, prefix=".wesep-") as temporary:
+        staging = Path(temporary)
+        archive = staging / "checkpoints.zip"
+        logger.info("Downloading the official WeSep Real-TSE checkpoint archive")
+        try:
+            downloaded = download(id=CHECKPOINT_ARCHIVE_ID, output=str(archive), use_cookies=False)
+        except DownloadError as exc:
+            raise RuntimeError(f"Google Drive checkpoint download failed: {exc}") from exc
+        if downloaded is None:
+            raise RuntimeError("Google Drive did not return the WeSep checkpoint archive")
+        digest = content_digest(archive)
+        if digest != CHECKPOINT_ARCHIVE_SHA256:
+            raise RuntimeError(f"WeSep checkpoint archive SHA-256 mismatch: got {digest}")
+
+        # Stage only the files used by the two Real-TSE variants.
+        with ZipFile(archive) as bundle:
+            for variant in CHECKPOINTS:
+                target_dir = staging / variant
+                target_dir.mkdir()
+                for filename in CHECKPOINT_FILES:
+                    member = f"{variant}/{filename}"
+                    target = target_dir / filename
+                    with bundle.open(member) as source, target.open("wb") as output:
+                        shutil.copyfileobj(source, output)
+
+        # Publish each file atomically and retain any complete local checkpoint.
+        for variant in CHECKPOINTS:
+            destination = pretrained_dir / variant
+            if all((destination / filename).is_file() for filename in CHECKPOINT_FILES):
+                continue
+            destination.mkdir(exist_ok=True)
+            # Replace any file left by an incomplete run before filling the missing slot.
+            filenames = sorted(CHECKPOINT_FILES, key=lambda filename: not (destination / filename).is_file())
+            for filename in filenames:
+                (staging / variant / filename).replace(destination / filename)
+    return checkpoint
 
 
 def _run_settings(checkpoint: Path, seed: int) -> dict[str, object]:
@@ -63,14 +125,10 @@ def _validate_mixture(mixture: Path) -> None:
         raise ValueError(f"Mixture is {duration:.6f} seconds; WeSep accepts at most {MAX_MIXTURE_SECONDS} seconds")
 
 
-def _load_model(upstream_dir: Path, checkpoint: Path) -> Extractor:
-    """Load the extractor from the official checkout with its CLI settings."""
-    # The upstream wheel omits model modules that the source checkout provides.
-    sys.path.insert(0, str(upstream_dir))
-    try:
-        from wesep import load_model_local
-    finally:
-        sys.path.pop(0)
+def _load_model(checkpoint: Path) -> Extractor:
+    """Load the installed WeSep extractor with its upstream CLI settings."""
+    from wesep import load_model_local
+
     model = load_model_local(str(checkpoint))
     model.set_resample_rate(SAMPLE_RATE)
     model.set_vad(False)
@@ -102,12 +160,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input_dir", type=Path, required=True, help="Root of the mixture and enrollment tree.")
     parser.add_argument("--input_filter", nargs="+", help="Case-insensitive substrings of mixture paths.")
     parser.add_argument("--overwrite", action="store_true", help="Regenerate existing outputs for the same settings.")
-    parser.add_argument("--checkpoint", choices=CHECKPOINTS, required=True, help="Official Real-TSE checkpoint to run.")
     parser.add_argument("--seed", type=int, default=42, help="WeSep seed reset for each mixture (default 42).")
+    choices = ", ".join(CHECKPOINTS)
     parser.add_argument(
-        "--upstream_dir", type=Path, default=DEFAULT_UPSTREAM_DIR, help="Official WeSep source checkout."
+        "--model_path",
+        required=True,
+        help=f"Official Real-TSE checkpoint name ({choices}) or local directory with avg_model.pt and config.yaml.",
     )
-    parser.add_argument("--pretrained_dir", type=Path, help="Directory holding checkpoints. Defaults beside the clone.")
     args = parser.parse_args(argv)
     # WeSep's seed helper also calls NumPy's unsigned 32-bit seeding API.
     if not 0 <= args.seed < 2**32:
@@ -121,15 +180,11 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("No mixture/enrollment pairs selected in %s", args.input_dir)
         return 0
 
-    upstream_dir = args.upstream_dir.resolve()
-    pretrained_dir = args.pretrained_dir or upstream_dir.parent / "pretrained"
-    checkpoint = pretrained_dir.resolve() / args.checkpoint
     try:
-        if not (upstream_dir / "wesep" / "__init__.py").is_file():
-            raise FileNotFoundError(f"WeSep source package is missing in {upstream_dir}")
+        checkpoint = _resolve_model(args.model_path)
         settings = _run_settings(checkpoint, args.seed)
         inference_hash = write_inference_args(args.input_dir, settings)
-    except (ImportError, OSError) as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, BadZipFile) as exc:
         logger.error("Cannot prepare WeSep inference: %s", exc)
         return 1
 
@@ -150,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if model is None:
             try:
-                model = _load_model(upstream_dir, checkpoint)
+                model = _load_model(checkpoint)
             except (ImportError, OSError, RuntimeError, ValueError) as exc:
                 logger.error("Cannot load WeSep: %s", exc)
                 return 1

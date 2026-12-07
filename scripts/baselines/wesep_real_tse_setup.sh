@@ -29,15 +29,15 @@ run=(conda run --no-capture-output --prefix "$env_dir" python)
 "${run[@]}" -m pip install --index-url https://download.pytorch.org/whl/cu128 \
     'torch>=2.7.1,<2.9' 'torchaudio>=2.7.1,<2.9'
 # Install the packages used by evaluate.py without the training and development requirement pins.
+# WeSep's wheel omits model modules. Install the checkout in editable mode.
 # WeSpeaker imports its diarization and frontend dependencies at startup.
-"${run[@]}" -m pip install -e . "$upstream_dir" \
+"${run[@]}" -m pip install -e . -e "$upstream_dir" \
     "wespeaker @ git+https://github.com/wenet-e2e/wespeaker.git@$wespeaker_revision" \
-    'PyYAML>=6' 'onnxruntime>=1.20.1' 's3prl>=0.4.18' 'openai-whisper>=20240930' 'peft>=0.15.2'
+    'PyYAML>=6' 'onnxruntime>=1.20.1' 's3prl>=0.4.18' 'openai-whisper>=20240930' 'peft>=0.15.2' 'gdown>=6.5.2'
 "${run[@]}" -m pip check
+"${run[@]}" -c 'from wesep import load_model_local; from wesep.models import get_model; get_model("TSE_BSRNN_SPK")'
 "${run[@]}" "$upstream_dir/evaluate.py" --help
 
-printf 'Extract the official checkpoints into %s.\n' "$install_dir/pretrained"
-printf 'See https://github.com/REAL-TSE/wesep-real-tse#2-download-pretrained-model for the archive.\n'
 printf 'Run inference from the RTSS root after selecting a GPU with CUDA_VISIBLE_DEVICES.\n'
-printf '%q ' "${run[@]}" scripts/baselines/wesep_real_tse.py --upstream_dir "$upstream_dir"
-printf '%s\n' '--input_dir /path/to/inputs --checkpoint tfmap_context_100'
+printf '%q ' "${run[@]}" scripts/baselines/wesep_real_tse.py
+printf '%s\n' '--input_dir /path/to/inputs --model_path tfmap_context_100'

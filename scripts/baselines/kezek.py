@@ -14,13 +14,14 @@ import soundfile as sf
 from baseline_utils import get_mixture_enrollment_pairs
 from enrollment_matching import EnrollmentMatcher, enrollment_matching_log_path
 
+from realtime_speech_separation.evaluation.reporting import content_digest
 from realtime_speech_separation.utils.cli_utils import write_inference_args
 
 if TYPE_CHECKING:
     from kezek import Kezek
 
 logger = logging.getLogger(__name__)
-MODEL_REPO = "manifestro/kezek-v1"
+DEFAULT_MODEL = "manifestro/kezek-v1"
 MODEL_FILES = ("stage1_pairnet.pt", "fingerprint.pt", "separator.pt")
 DEVICE = "cuda"
 SAMPLE_RATE = 16_000
@@ -29,26 +30,31 @@ NORMALIZATION_PEAK = 0.9
 MINIMUM_PEAK = 1e-4
 
 
-def _resolve_model_revision() -> str:
-    """Cache the official weights and return their exact Hub revision."""
+def _resolve_model(model_path: str) -> tuple[Path, dict[str, object]]:
+    """Resolve Kezek weights from a local directory or an exact Hub snapshot."""
+    bundle = Path(model_path).expanduser()
+    if bundle.is_dir():
+        digests = {name: content_digest(bundle / name) for name in MODEL_FILES}
+        return bundle, {"bundle_sha256": digests}
+
     from huggingface_hub import snapshot_download
 
-    snapshot = snapshot_download(MODEL_REPO, allow_patterns=list(MODEL_FILES))
+    snapshot = snapshot_download(model_path, allow_patterns=list(MODEL_FILES))
     bundle = Path(snapshot)
     for name in MODEL_FILES:
         if not (bundle / name).is_file():
             raise FileNotFoundError(f"Kezek model snapshot is missing {name}: {bundle}")
-    return bundle.name
+    return bundle, {"repo_id": model_path, "revision": bundle.name}
 
 
-def _run_settings(matcher: EnrollmentMatcher, revision: str) -> dict[str, object]:
+def _run_settings(matcher: EnrollmentMatcher, model_provenance: dict[str, object]) -> dict[str, object]:
     """Record the installed runtime and upstream inference defaults."""
     import torch
 
     return {
         "baseline": "Kezek",
         "upstream_version": version("kezek"),
-        "model": {"repo_id": MODEL_REPO, "revision": revision},
+        "model": model_provenance,
         "backend": "pytorch",
         "backend_versions": {
             **{name: version(name) for name in ("torch", "torchaudio", "numpy")},
@@ -71,7 +77,7 @@ def _run_settings(matcher: EnrollmentMatcher, revision: str) -> dict[str, object
     }
 
 
-def _load_model(revision: str) -> Kezek:
+def _load_model(bundle: Path) -> Kezek:
     """Load the installed upstream model once on the first visible CUDA device."""
     import torch
 
@@ -85,7 +91,8 @@ def _load_model(revision: str) -> Kezek:
         from kezek import Kezek
     finally:
         sys.path[:] = original_path
-    return Kezek.from_pretrained(repo=MODEL_REPO, revision=revision, dev=DEVICE)
+    weights = [bundle / name for name in MODEL_FILES]
+    return Kezek(*weights, dev=DEVICE)
 
 
 def _run_pair(model: Kezek, matcher: EnrollmentMatcher, mixture: Path, enrollment: Path, output: Path) -> None:
@@ -126,6 +133,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input_dir", type=Path, required=True, help="Root of the mixture and enrollment tree.")
     parser.add_argument("--input_filter", nargs="+", help="Case-insensitive substrings of mixture paths.")
     parser.add_argument("--overwrite", action="store_true", help="Regenerate existing outputs for the same settings.")
+    parser.add_argument(
+        "--model_path", default=DEFAULT_MODEL, help=f"Local weights directory or Hub ID (default: {DEFAULT_MODEL})."
+    )
     args = parser.parse_args(argv)
     if not args.input_dir.is_dir():
         parser.error(f"Input directory does not exist: {args.input_dir}")
@@ -139,8 +149,8 @@ def main(argv: list[str] | None = None) -> int:
     # Resolve the settings before looking for complete outputs with the same hash.
     try:
         matcher = EnrollmentMatcher()
-        revision = _resolve_model_revision()
-        settings = _run_settings(matcher, revision)
+        bundle, model_provenance = _resolve_model(args.model_path)
+        settings = _run_settings(matcher, model_provenance)
         inference_hash = write_inference_args(args.input_dir, settings)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         logger.error("Cannot prepare Kezek inference: %s", exc)
@@ -158,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if model is None:
             try:
-                model = _load_model(revision)
+                model = _load_model(bundle)
             except (ImportError, OSError, RuntimeError, ValueError) as exc:
                 logger.error("Cannot load Kezek: %s", exc)
                 return 1

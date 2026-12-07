@@ -1,6 +1,6 @@
 # Baseline inference implementation plan
 
-Stages 1–5 are implemented. Stage 6 is pending.
+Stages 1–6 are complete.
 
 ## Objective and scope
 
@@ -21,11 +21,13 @@ The existing `rtss.eval` CLI can then group and evaluate all five configurations
 alongside RTSS output. [Evaluation protocol](../evaluation-protocol.md) ·
 [Evaluation CLI](../../src/realtime_speech_separation/eval_cli.py)
 
+[Baseline setup and usage](../../scripts/baselines/README.md)
+
 ## Documentation
 
-Keep the baseline specification focused on requirements. Record each stage's
-implementation decisions, dependencies, tested setup and invocation commands,
-and verification results in that stage's implementation notes.
+Keep the baseline specification focused on requirements. Record implementation
+decisions, dependencies, and verification results in each stage's notes. Keep
+setup and invocation commands in the [baseline guide](../../scripts/baselines/README.md).
 [Baseline specification](../evaluation-baselines.md)
 
 ## Changes from current inference
@@ -170,35 +172,7 @@ as it lands.
   incomplete output WAV.
   [Matcher](../../scripts/baselines/enrollment_matching.py)
 
-**Setup and invocation**
-
-Run the setup script from the RTSS root. It defaults to
-`output/baselines/fastdialoguesidon` and accepts an alternate install directory.
-It uses Python 3.12, CUDA 13.0 builds of PyTorch and TorchAudio, and installs
-TorchCodec and FFmpeg for inputs outside the upstream PCM16 fast path.
-[Setup script](../../scripts/baselines/fastdialoguesidon_setup.sh)
-
-```bash
-bash scripts/baselines/fastdialoguesidon_setup.sh
-```
-
-The matcher uses the verified WeSpeaker cache shared with evaluation. It
-downloads the export on a cache miss. [WeSpeaker cache](../../README.md#model-cache-and-selection)
-
-Follow the common smoke test to copy the sample and select a GPU. `--model_path`
-accepts a local bundle directory or a Hugging Face model ID and defaults to
-`higurashi-ai/FastDialogueSidon`. Hugging Face Hub downloads and caches the
-required files in-process. `--input_filter` accepts one or more case-insensitive
-mixture path substrings. A run reuses a pair when its WAV and enrollment
-matching log both exist. Use `--overwrite` to regenerate the pair.
-
-```bash
-conda run --no-capture-output --prefix output/baselines/fastdialoguesidon/env \
-    python scripts/baselines/fastdialoguesidon.py \
-    --input_dir /path/to/temporary/inputs \
-    --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
-    --seed=42 --overwrite
-```
+[FastDialogueSidon setup and invocation](../../scripts/baselines/README.md#fastdialoguesidon)
 
 **Verification**
 
@@ -250,33 +224,7 @@ conda run --no-capture-output --prefix output/baselines/fastdialoguesidon/env \
   and enrollment matching settings. [Runner](../../scripts/baselines/dialoguesidon2.py) ·
   [Enrollment matcher](../../scripts/baselines/enrollment_matching.py)
 
-**Setup and invocation**
-
-Run the setup script from the RTSS root. It defaults to
-`output/baselines/dialoguesidon2` and accepts an alternate install directory.
-It uses Python 3.12, PyTorch and TorchAudio 2.8 with CUDA 12.8, and FFmpeg for
-audio decoding. Sidon's relative-key attention uses the Transformers 4 API.
-Pip installs Sidon from a temporary checkout of the commit pinned in the script.
-[Setup script](../../scripts/baselines/dialoguesidon2_setup.sh)
-
-```bash
-bash scripts/baselines/dialoguesidon2_setup.sh
-```
-
-Follow the common smoke test to copy the input pair and select a GPU.
-`--model_path` defaults to `sarulab-speech/DialogueSidon2` and accepts a
-Hugging Face Hub model ID or a local release directory containing
-`config.json` and `model.safetensors`. Hub releases and the shared WeSpeaker
-model are cached on first use. [DialogueSidon2 release](https://huggingface.co/sarulab-speech/DialogueSidon2) ·
-[WeSpeaker cache](../../README.md#model-cache-and-selection)
-
-```bash
-conda run --no-capture-output --prefix output/baselines/dialoguesidon2/env \
-    python scripts/baselines/dialoguesidon2.py \
-    --input_dir /path/to/temporary/inputs \
-    --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
-    --overwrite
-```
+[DialogueSidon2 setup and invocation](../../scripts/baselines/README.md#dialoguesidon2)
 
 **Verification**
 
@@ -320,39 +268,16 @@ conda run --no-capture-output --prefix output/baselines/dialoguesidon2/env \
   and overlap durations, writes the two tracks directly as one stereo PCM16
   WAV, and applies the shared matcher. Pair failures are reported individually.
   [Runner](../../scripts/baselines/kezek.py) · [Enrollment matcher](../../scripts/baselines/enrollment_matching.py)
-- The runner uses the official `manifestro/kezek-v1` checkpoint and the
-  upstream inference defaults, including the internal spectral initializer
-  seed of zero. The runner passes the resolved Hub revision to
-  `Kezek.from_pretrained` so the loaded weights match the recorded revision.
+- The runner defaults to the official `manifestro/kezek-v1` checkpoint and the
+  upstream inference settings, including the internal spectral initializer
+  seed of zero. `--model_path` accepts a Hub ID or a local weights directory.
+  The runner passes the resolved files directly to the upstream constructor.
   The inference hash records the installed Kezek version, model snapshot
-  revision, backend and inference settings, and enrollment matching settings.
+  revision or local weights digests, backend and inference settings, and
+  enrollment matching settings.
   [Kezek weights](https://huggingface.co/manifestro/kezek-v1) · [Kezek source](https://github.com/Manifestro/kezek/tree/e6af6cf4b3b8c97517e22f988df9d3965755186d)
 
-**Setup and invocation**
-
-Run the setup script from the RTSS root. It defaults to
-`output/baselines/kezek` and accepts an alternate install directory. It uses
-Python 3.12 and CUDA 12.8 builds of PyTorch and TorchAudio. Pip installs
-Kezek from a temporary checkout of `e6af6cf4b3b8c97517e22f988df9d3965755186d`.
-[Setup script](../../scripts/baselines/kezek_setup.sh)
-
-```bash
-bash scripts/baselines/kezek_setup.sh
-```
-
-Follow the common smoke test to copy the input pair and select a CUDA GPU
-with bfloat16 support. The first run caches the Kezek checkpoint and the
-shared WeSpeaker model. A run reuses a pair when its WAV and enrollment
-matching log both exist. Use `--overwrite` to regenerate the pair.
-[WeSpeaker cache](../../README.md#model-cache-and-selection)
-
-```bash
-conda run --no-capture-output --prefix output/baselines/kezek/env \
-    python scripts/baselines/kezek.py \
-    --input_dir /path/to/temporary/inputs \
-    --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
-    --overwrite
-```
+[Kezek setup and invocation](../../scripts/baselines/README.md#kezek)
 
 **Verification**
 
@@ -377,6 +302,8 @@ conda run --no-capture-output --prefix output/baselines/kezek/env \
   60-second sample in separate subdirectories. Both WAVs and matching logs
   were byte-identical to the CLI-based runner's output under hash
   `898afcf9`. Both pairs were reused with the Hub offline and CUDA hidden.
+- The Hub default and a local `--model_path` produced byte-identical WAVs
+  on the H200. The Hub default retained hash `898afcf9`.
 
 ### Stage 5 — Add both WeSep Real-TSE checkpoints
 
@@ -405,8 +332,9 @@ conda run --no-capture-output --prefix output/baselines/kezek/env \
 
 **Implementation notes**
 
-- The runner requires `--checkpoint` for either the non-causal
-  `tfmap_context_100` or the causal `tfmap_context_causal_100`. It checks the
+- The runner requires `--model_path` for the non-causal
+  `tfmap_context_100`, the causal `tfmap_context_causal_100`, or a local
+  checkpoint directory. It checks the
   mixture's frame count against the 60-second limit at its original sample
   rate. The first valid pair that needs inference loads the model on CUDA
   through `wesep.load_model_local`. Each pair uses `extract_speech` with
@@ -427,48 +355,26 @@ conda run --no-capture-output --prefix output/baselines/kezek/env \
   in WeSep's seed helper.
   [Upstream inference source](https://github.com/REAL-TSE/wesep-real-tse/blob/d9ed77d788e9bc8ca08d15854defe404e4593773/evaluate.py)
 
-**Setup and invocation**
+- The setup pins WeSep at `d9ed77d788e9bc8ca08d15854defe404e4593773`
+  and WeSpeaker at `8f53b6485d9f88a207bd17e7f8dba899495ec794`. It keeps
+  TorchAudio's native file loader and the backend API used by S3PRL,
+  and installs the inference dependencies directly so pip can resolve
+  NumPy, librosa, and tqdm against RTSS's minimums. Setup installs the checkout
+  in editable mode because the upstream wheel omits model modules.
+  [Setup script](../../scripts/baselines/wesep_real_tse_setup.sh)
+- The runner fetches the official Google Drive ZIP when the requested
+  checkpoint is absent from the default cache. It verifies the archive's
+  SHA-256 and caches both Real-TSE variants from the single download.
+  The language-based ModelScope helper exposes one English BSRNN/ECAPA
+  model. Its downloaded config uses `BSRNN`, and its weights digest differs
+  from both `TSE_BSRNN_SPK` checkpoints in the official Drive archive.
+  The cache lives under `${XDG_CACHE_HOME:-$HOME/.cache}/rtss/baselines/wesep_real_tse/`.
+  A local `--model_path` uses existing files. Inference hashes include the
+  checkpoint contents.
+  [Official checkpoint archive](https://github.com/REAL-TSE/wesep-real-tse#2-download-pretrained-model) ·
+  [ModelScope helper](https://github.com/REAL-TSE/wesep-real-tse/blob/main/wesep/cli/hub.py)
 
-Run the setup from the RTSS root. It defaults to
-`output/baselines/wesep_real_tse` and accepts an alternate install directory.
-It clones WeSep at `d9ed77d788e9bc8ca08d15854defe404e4593773` and installs
-WeSpeaker at `8f53b6485d9f88a207bd17e7f8dba899495ec794` as upstream specifies.
-The setup uses Python 3.12, CUDA 12.8 builds of PyTorch and TorchAudio, and the
-RTSS core package. The TorchAudio range keeps both its native file loader and
-the backend API used by S3PRL. The setup installs PyYAML and the packages
-WeSpeaker imports at startup, including ONNX Runtime, S3PRL, OpenAI Whisper
-and PEFT. The Whisper frontend imports `openai-whisper` under the name
-`whisper`. These checkpoint runs use their bundled speaker encoder. Installing
-the inference dependencies directly lets pip resolve NumPy, librosa, and tqdm
-against the RTSS minimums. WeSpeaker's dependency on `hdbscan` 0.8.37 required
-a C compiler for its Python 3.12 wheel build.
-[Setup script](../../scripts/baselines/wesep_real_tse_setup.sh)
-
-```bash
-bash scripts/baselines/wesep_real_tse_setup.sh
-```
-
-Download the official checkpoint archive and extract the two `tfmap_context_*`
-directories into `output/baselines/wesep_real_tse/pretrained/`. Each directory
-contains `avg_model.pt` and `config.yaml`. The default model location is the
-`pretrained` directory beside the upstream clone. Use `--upstream_dir` for a
-clone at a custom location and `--pretrained_dir` if the checkpoints are
-stored elsewhere. The runner imports WeSep from the clone, which contains
-model modules omitted by the upstream wheel.
-[Official checkpoint download](https://github.com/REAL-TSE/wesep-real-tse#2-download-pretrained-model)
-
-After copying the sample into a temporary input tree and selecting a GPU as
-described in the common smoke test, run both variants separately.
-
-```bash
-for checkpoint in tfmap_context_100 tfmap_context_causal_100; do
-    conda run --no-capture-output --prefix output/baselines/wesep_real_tse/env \
-        python scripts/baselines/wesep_real_tse.py \
-        --input_dir /path/to/temporary/inputs \
-        --input_filter CallFriend_eng_n/6952/target_channel_0/29.wav \
-        --checkpoint "$checkpoint" --seed 42 --overwrite
-done
-```
+[WeSep Real-TSE setup and invocation](../../scripts/baselines/README.md#wesep-real-tse)
 
 **Verification**
 
@@ -492,15 +398,23 @@ done
 - Both variants rejected a mixture of 480,001 frames at 8 kHz before
   loading a model. Case-insensitive filtering reused both WAVs with
   CUDA hidden. A second clean setup at a custom install path reused the
-  non-causal WAV using `--upstream_dir` and `--pretrained_dir`. An empty
-  selection succeeded before checking the upstream path. Ruff lint and
+  non-causal WAV using the local checkpoint. An empty selection succeeded
+  before resolving the model. Ruff lint and
   format passed, and pytest reported 296 passed and 11 skipped.
+- With an empty cache, the Python runner downloaded the official archive
+  once. Both variants ran on an H200 with the same checkpoint digests and
+  byte-identical WAVs as the Stage 5 runs under hashes `6cdd2c50` and
+  `ec2c9b5e`. A cached run reused the result with CUDA hidden. A failed
+  checksum left the cache empty, and the local override skipped downloading.
+- The editable setup passed the model import check and `pip check`. The
+  revised `--model_path` ran both official names from a fresh XDG cache and
+  ran the non-causal model from a local directory. All three WAVs matched
+  the previous inference outputs byte for byte.
 
 ### Stage 6 — Verify evaluator compatibility and document the workflow
 
-- Add a README link to baseline setup and usage in this plan. Keep tested
-  install and invocation commands, checkpoint selection, output naming, and
-  enrollment matching details in the relevant stage notes.
+- Link from the root README to the baseline guide for setup and invocation,
+  checkpoint selection, output naming, and enrollment matching.
 - Copy the example's reference and an existing RTSS separation into the
   temporary tree for integration. Run `rtss.eval --metrics core` with the same
   filter and verify that RTSS and the baseline configurations produce distinct
@@ -512,6 +426,42 @@ done
 - Run the existing Ruff lint, Ruff format, and pytest checks in the `audio`
   environment for the shared utility changes. Use the clean-environment smoke
   runs as the checks for baseline setup and inference.
+
+**Implementation notes**
+
+- The integration used a temporary copy of the 60-second CallFriend
+  `29.wav` mixture, its enrollment and stereo reference, and the existing RTSS
+  separation. It reused the clean-environment smoke outputs for DialogueSidon2
+  and both WeSep checkpoints after confirming their mixture and enrollment
+  copies were byte-identical. FastDialogueSidon ran again in its dedicated
+  environment at seed 42. Its provenance records Transformers `5.26.0`, while
+  the Stage 2 run used `5.25.1`.
+- The filtered CPU `rtss.eval --metrics core` run processed the following six
+  outputs under one evaluation ID. Each inference hash matched its root args
+  record and had its own per-separation JSON, summary JSON, and metrics CSV.
+  Discovery skipped all three enrollment matching logs. Both WeSep summaries
+  counted one target-only recording. Their per-separation JSON and CSV marked
+  the residual channel unavailable with reason `missing_output_channel`.
+
+| Output | Inference hash | Native WAV |
+| --- | --- | --- |
+| RTSS | `dcaf4f46` | Stereo, 16 kHz |
+| FastDialogueSidon | `ab89a4d0` | Stereo, 24 kHz |
+| DialogueSidon2 | `b35203e1` | Stereo, 24 kHz |
+| Kezek | `898afcf9` | Stereo, 16 kHz |
+| WeSep Real-TSE non-causal | `6cdd2c50` | Mono, 16 kHz |
+| WeSep Real-TSE causal | `ec2c9b5e` | Mono, 16 kHz |
+
+- Kezek served as the reuse and overwrite check. With CUDA hidden and the
+  Hub offline, it reused the `29.wav` separation and matching log without
+  changing either file's modification time. On an H200, `--overwrite`
+  regenerated both files byte-for-byte under `898afcf9`. Changing only the
+  filter to the neighboring `111.wav` produced its Kezek output under the
+  same hash and left the `29.wav` files untouched. Evaluating `111.wav`
+  separately produced one RTSS report set and one Kezek report set under a
+  different selection ID. The reports for both selections coexisted.
+- Ruff lint and format checks passed in `audio`. Pytest reported 296 passed
+  and 11 skipped.
 
 ## Common smoke test
 
