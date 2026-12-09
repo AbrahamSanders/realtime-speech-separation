@@ -128,15 +128,22 @@ class RealtimeSeparator:
             next_token = next(self.resources.llm.generate(input_ids, reset=False))
             if rollout_step == 0 and next_token_override is not None:
                 next_token = next_token_override
-            ch_0_logits = np.ctypeslib.as_array(self.resources.llm._ctx.get_logits(), shape=(self.resources.llm._n_vocab,))
+            ch_0_logits = np.ctypeslib.as_array(
+                self.resources.llm._ctx.get_logits(), shape=(self.resources.llm._n_vocab,)
+            )
             ch_0_logprob = Llama.logits_to_logprobs(ch_0_logits)[next_token]
             next_token_2 = next(self.resources.llm.generate([next_token], reset=False))
-            ch_1_logits = np.ctypeslib.as_array(self.resources.llm._ctx.get_logits(), shape=(self.resources.llm._n_vocab,))
+            ch_1_logits = np.ctypeslib.as_array(
+                self.resources.llm._ctx.get_logits(), shape=(self.resources.llm._n_vocab,)
+            )
             ch_1_logprob = Llama.logits_to_logprobs(ch_1_logits)[next_token_2]
             cum_logprob += ch_0_logprob + ch_1_logprob
 
             if rollout_step == 0:
-                next_token_, next_token_2_ = next_token, next_token_2, 
+                next_token_, next_token_2_ = (
+                    next_token,
+                    next_token_2,
+                )
             if rollout_step / self.resources.mono_audio_tokenizer.framerate >= self.config.rollout_secs:
                 self.resources.llm.n_tokens = llm_n_tokens
                 return next_token_, next_token_2_, cum_logprob

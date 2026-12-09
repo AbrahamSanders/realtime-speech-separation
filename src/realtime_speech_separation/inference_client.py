@@ -1,6 +1,6 @@
-from functools import partial
 import argparse
 import logging
+from functools import partial
 
 import gradio as gr
 import matplotlib.pyplot as plt
@@ -15,6 +15,7 @@ from .utils.audio_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
 
 def set_config_and_reset(
     separator: RealtimeSeparator,
