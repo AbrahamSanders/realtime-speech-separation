@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
+from llama_cpp import Llama
 
 from . import RealtimeSeparatorConfig, RealtimeSeparatorResources
 from .realtime_separator_profiler import RealtimeSeparatorProfilerCollection
@@ -27,11 +28,18 @@ class RealtimeSeparator:
 
     @property
     def total_frames(self) -> int:
+        """Total number of audio frames processed, counting each channel separately."""
         return len(self.audio_tokens_idx)
 
     @property
+    def total_clock_frames(self) -> int:
+        """Total number of audio frames processed, counting once per group of 3 channels (Mono Left Right)."""
+        return self.total_frames // 3
+
+    @property
     def total_secs(self) -> float:
-        return self.total_frames / (self.resources.mono_audio_tokenizer.framerate * 3)
+        """Total number of seconds of audio processed."""
+        return self.total_clock_frames / self.resources.mono_audio_tokenizer.framerate
 
     def reset(self):
         self.resources.mono_audio_tokenizer.reset_context()
@@ -84,6 +92,12 @@ class RealtimeSeparator:
         self.delay_silence = self.resources.stereo_audio_tokenizer.tokenize_audio(
             np.zeros((2, self.chunk_size_samples), dtype=np.float32)
         )
+        self.resources.mono_audio_tokenizer.reset_context()
+        rollout_samples = int(self.config.rollout_secs * self.resources.mono_audio_tokenizer.sampling_rate)
+        rollout_silence = self.resources.mono_audio_tokenizer.tokenize_audio(
+            np.zeros(rollout_samples, dtype=np.float32)
+        )
+        self.rollout_silence_input_ids = self.resources.tokenizer.encode(rollout_silence, add_special_tokens=False)
 
         self.profilers = RealtimeSeparatorProfilerCollection(self.config)
 
@@ -105,6 +119,30 @@ class RealtimeSeparator:
             self.trim_to_secs += self.config.trim_by_secs
             self.recompute_kv_cache(0)
 
+    def rollout(self, next_token_override: int | None = None) -> tuple[int, int, float]:
+        input_ids = self.input_ids[-2:]
+        llm_n_tokens = self.resources.llm.n_tokens
+        cum_logprob = 0.0
+        rollout_step = 0
+        while True:
+            next_token = next(self.resources.llm.generate(input_ids, reset=False))
+            if rollout_step == 0 and next_token_override is not None:
+                next_token = next_token_override
+            ch_0_logits = np.ctypeslib.as_array(self.resources.llm._ctx.get_logits(), shape=(self.resources.llm._n_vocab,))
+            ch_0_logprob = Llama.logits_to_logprobs(ch_0_logits)[next_token]
+            next_token_2 = next(self.resources.llm.generate([next_token], reset=False))
+            ch_1_logits = np.ctypeslib.as_array(self.resources.llm._ctx.get_logits(), shape=(self.resources.llm._n_vocab,))
+            ch_1_logprob = Llama.logits_to_logprobs(ch_1_logits)[next_token_2]
+            cum_logprob += ch_0_logprob + ch_1_logprob
+
+            if rollout_step == 0:
+                next_token_, next_token_2_ = next_token, next_token_2, 
+            if rollout_step / self.resources.mono_audio_tokenizer.framerate >= self.config.rollout_secs:
+                self.resources.llm.n_tokens = llm_n_tokens
+                return next_token_, next_token_2_, cum_logprob
+            input_ids = [next_token_2, self.rollout_silence_input_ids[rollout_step]]
+            rollout_step += 1
+
     def process_audio_input_ids(
         self,
         audio_chunk_input_ids: list[int],
@@ -118,10 +156,13 @@ class RealtimeSeparator:
             # predict next two tokens
             if self.total_secs < self.config.delay_secs:
                 next_token = next_token_2 = self.skip_char_token_id
-                self.resources.llm.eval(self.input_ids[-2:] + [next_token])
             else:
-                next_token = next(self.resources.llm.generate(self.input_ids[-2:], reset=False))
-                next_token_2 = next(self.resources.llm.generate([next_token], reset=False))
+                next_token, next_token_2, logprob = self.rollout()
+                _, swap_next_token_2, swap_logprob = self.rollout(next_token_override=next_token_2)
+                if swap_logprob > logprob:
+                    next_token, next_token_2 = next_token_2, swap_next_token_2
+            self.resources.llm.eval(self.input_ids[-2:] + [next_token])
+
             self.input_ids.extend([next_token, next_token_2])
             self.audio_tokens_idx.extend(
                 [

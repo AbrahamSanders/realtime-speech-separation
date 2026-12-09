@@ -30,6 +30,7 @@ class RealtimeSeparatorConfig:
     max_context_secs: float = 60.0
     trim_by_secs: float = 15.0
     seed: int | None = 42
+    rollout_secs: float = 0.0
     header_delay_token: str = "<|delay_{delay_ms}ms|>"
     header_target_voice_token: str = "<|target_voice|>"
     header_end_token: str = "<|end_header|>"

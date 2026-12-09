@@ -21,6 +21,7 @@ def set_config_and_reset(
     enrollment_audio: tuple[int, np.ndarray],
     delay_secs: float,
     seed: int,
+    rollout_secs: float,
     chunk_size_secs: float,
     temperature: float,
     top_k: int,
@@ -41,6 +42,7 @@ def set_config_and_reset(
     )
     config.delay_secs = float(delay_secs)
     config.seed = int(seed) if seed else None
+    config.rollout_secs = float(rollout_secs)
     config.chunk_size_secs = float(chunk_size_secs)
     config.temperature = float(temperature)
     config.top_k = int(top_k)
@@ -141,6 +143,14 @@ def main(argv: list[str] | None = None) -> int:
                 label="Delay (seconds)",
             ),
             gr.Number(config.seed, minimum=0, step=1, label="Random seed (0 for random)"),
+            gr.Slider(
+                0.0,
+                0.1,
+                config.rollout_secs,
+                value=config.rollout_secs,
+                step=0.02,
+                label="Rollout (seconds)",
+            ),
             gr.Slider(
                 0.02,
                 1.0,
