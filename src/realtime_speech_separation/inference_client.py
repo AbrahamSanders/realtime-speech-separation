@@ -1,3 +1,4 @@
+from functools import partial
 import argparse
 import logging
 
@@ -15,10 +16,8 @@ from .utils.audio_utils import (
 
 logger = logging.getLogger(__name__)
 
-separator = None
-
-
 def set_config_and_reset(
+    separator: RealtimeSeparator,
     enrollment_audio: tuple[int, np.ndarray],
     delay_secs: float,
     seed: int,
@@ -59,11 +58,12 @@ def set_config_and_reset(
 
 
 def run_separator(
+    separator: RealtimeSeparator,
     input_audio: tuple[int, np.ndarray],
     stream_output: bool,
     *config_args,
 ):
-    set_config_and_reset(*config_args)
+    set_config_and_reset(separator, *config_args)
 
     sr, input_audio = to_resampled_mono(
         input_audio,
@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config = separator.config
     interface = gr.Interface(
-        fn=run_separator,
+        fn=partial(run_separator, separator),
         inputs=[
             gr.Audio(label="Input Audio (Converted to mono if stereo)"),
             gr.Checkbox(False, label="Stream Output"),

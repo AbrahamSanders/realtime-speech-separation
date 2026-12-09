@@ -61,6 +61,8 @@ def to_resampled_mono(
     sr, input_audio = input_audio
     if input_audio.dtype == np.int16:
         input_audio = input_audio.astype("float32") / 32768.0
+    if input_audio.dtype == np.int32:
+        input_audio = input_audio.astype("float32") / 2147483648.0
     if input_audio.ndim == 2:
         if input_audio.shape[1] == 2 and input_audio.shape[0] > 2:
             input_audio = input_audio.T
