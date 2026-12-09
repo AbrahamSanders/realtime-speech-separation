@@ -20,7 +20,7 @@ run_inference() {
     shift
     conda run --no-capture-output --prefix "output/baselines/$baseline/env" \
         python "scripts/baselines/$baseline.py" \
-        --input_dir "$input_dir" --input_filter CallFriend_eng "$@"
+        --input_dir "$input_dir" --input_filter CallFriend "$@"
 }
 
 bash scripts/baselines/fastdialoguesidon_setup.sh

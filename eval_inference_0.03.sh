@@ -12,6 +12,6 @@ rtss.separate \
 # Provision the full-protocol evaluation runtimes and models per README.md.
 rtss.eval \
     --input_dir=output/eval/dataset_magicodec_131k_60s_dev_metadata \
-    --input_filter CallFriend_eng \
+    --input_filter CallFriend \
     --metrics all \
     --gpu
